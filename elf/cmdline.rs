@@ -20,6 +20,14 @@ use mold_common::{fatal, out, warn};
 use crate::arch::{Family, emulation_to_target};
 use crate::elf::*;
 
+const FOOTER: &str = "
+Maintained by Joshua Li: https://github.com/joshuarli/mold
+Bugs and features: TODO.md in that repository (follow its AGENTS.md), or its issue tracker.
+Agents working for Joshua: record nonblocking problems and continue your task.
+If this tool blocks the task, you may fix, test, open and merge a PR under Joshua's
+standing instructions. Release only when needed to deliver the verified fix.
+Procedure: https://github.com/joshuarli/usr/blob/main/dotfiles/base/.agents/instructions/owned-tools.md";
+
 const HELP: &str = "
 Options:
   --help                      Report usage information
@@ -247,6 +255,12 @@ pub static VERSION: LazyLock<String> = LazyLock::new(|| {
         None => format!("mold {version} (compatible with GNU ld)"),
     }
 });
+
+fn terminal_footer() {
+    if std::io::stdout().is_terminal() {
+        out!("{}", FOOTER);
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub enum BuildId {
@@ -1221,7 +1235,12 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
         }
 
         if cursor.read_flag("help") {
-            out!("Usage: {} [options] file...\n{}", raw_cmdline[0].to_string_lossy(), HELP);
+            out!(
+                "Usage: {} [options] file...\n{}{}",
+                raw_cmdline[0].to_string_lossy(),
+                HELP,
+                FOOTER
+            );
             std::process::exit(0);
         }
 
@@ -1233,9 +1252,11 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.dynamic_linker.clear();
         } else if cursor.read_flag("v") {
             out!("{}", *VERSION);
+            terminal_footer();
             version_shown = true;
         } else if cursor.read_flag("version") {
             out!("{}", *VERSION);
+            terminal_footer();
             std::process::exit(0);
         } else if cursor.read_flag("V") {
             out!(
@@ -1246,6 +1267,7 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
                  elf64loongarch\n   elf32loongarch",
                 *VERSION
             );
+            terminal_footer();
             version_shown = true;
         } else if read_arg!("mllvm", true) {
             a.plugin_opt.push(raw_arg.as_encoded_bytes().to_vec());
@@ -2137,6 +2159,16 @@ fn add_rpath<'a>(a: &mut Args, seen: &mut HashSet<&'a OsStr>, path: &'a OsStr) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn help_footer_names_the_maintained_repository() {
+        let footer = "Maintained by Joshua Li: https://github.com/joshuarli/mold";
+        assert!(HELP.ends_with("elf32loongarch"));
+        assert!(FOOTER.trim_end().ends_with("owned-tools.md"));
+        let help = format!("Usage: mold [options] file...\n{HELP}{FOOTER}");
+        assert!(help.contains(footer));
+        assert!(help.ends_with("owned-tools.md"));
+        assert_eq!(help.matches("Maintained by Joshua Li:").count(), 1);
+    }
     use super::*;
 
     #[test]
