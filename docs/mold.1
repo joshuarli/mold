@@ -42,9 +42,9 @@ These Unix semantics are tricky and sometimes considered harmful\. For example, 
 .P
 Whether good or bad, you should keep these semantics in mind to understand Unix linkers' behaviors\.
 .SS "Build reproducibility"
-\fBmold\fR's output is deterministic\. That is, if you pass the same object files and the same command\-line options to the same version of \fBmold\fR, it is guaranteed that \fBmold\fR produces bit\-for\-bit identical output\. The linker's internal randomness, such as the timing of thread scheduling or iteration orders of hash tables, doesn't affect the output\.
+\fBmold\fR's output is deterministic unless an option explicitly randomizes it, as \fB\-\-build\-id=uuid\fR and \fB\-\-shuffle\-sections\fR without a seed do\. That is, if you pass the same object files, command\-line options, and environment settings to the same version of \fBmold\fR, it is guaranteed that \fBmold\fR produces bit\-for\-bit identical output\. The linker's internal randomness, such as the timing of thread scheduling or iteration orders of hash tables, doesn't affect the output\.
 .P
-\fBmold\fR does not have any host\-specific default settings, unlike the GNU linkers, which have some configurable values, such as system\-dependent library search paths, hard\-coded at build time\. \fBmold\fR depends only on its command\-line arguments\.
+\fBmold\fR does not use the GNU linkers' build\-time configurable, system\-dependent library search paths\.
 .SH "OPTION NOTATIONS"
 Long options are spelled with two dashes\. Some also accept a single dash, but which ones do is somewhat arbitrary for historical reasons\. \fBmold\fR follows the conventions of other linkers for compatibility\. For example, \fB\-\-export\-dynamic\fR can be spelled \fB\-export\-dynamic\fR, while \fB\-\-execute\-only\fR requires two dashes\.
 .P
@@ -273,9 +273,7 @@ Set the address of the first byte of the text segment\.
 Normally, the linker reports an error if there is more than one definition of a symbol\. This option changes the default behavior so that it doesn't report an error for duplicate definitions and instead uses the first definition\.
 .TP
 \fB\-\-allow\-shlib\-undefined\fR, \fB\-\-no\-allow\-shlib\-undefined\fR
-Even if \fBmold\fR succeeds in linking a main executable without undefined symbol errors, you may still encounter symbol lookup errors at runtime because some symbols that shared libraries refer to are not defined in any ELF module\. This occurs because \fBmold\fR ignores undefined symbols in shared libraries by default\.
-.IP
-If you pass \fB\-\-no\-allow\-shlib\-undefined\fR, \fBmold\fR verifies that undefined symbols in shared libraries given to the linker can be resolved at link\-time\. In other words, this converts the runtime error to a link\-time error\.
+Even if \fBmold\fR succeeds in linking a main executable without undefined symbol errors, you may still encounter symbol lookup errors at runtime because some symbols that shared libraries refer to are not defined in any ELF module\. When creating an executable, \fBmold\fR verifies at link\-time that undefined symbols in shared libraries given to the linker can be resolved\. When creating a shared library, it does not\. \fB\-\-allow\-shlib\-undefined\fR disables the verification, and \fB\-\-no\-allow\-shlib\-undefined\fR enables it\.
 .IP
 Note that you need to pass all shared libraries, including indirectly dependent ones, to the linker as arguments for \fB\-l\fR\. If a shared library depends on a library that's not passed to the linker, the verification will be skipped for that file\.
 .TP
@@ -285,10 +283,10 @@ By default, shared libraries given to the linker are unconditionally added to th
 The \fB\-\-no\-as\-needed\fR option restores the default behavior for subsequent files\.
 .TP
 \fB\-\-build\-id\fR=[ \fBmd5\fR | \fBsha1\fR | \fBsha256\fR | \fBfast\fR | \fBuuid\fR | \fB0x\fR\fIhexstring\fR | \fBnone\fR ]
-Create a \fB\.note\.gnu\.build\-id\fR section containing a byte string to uniquely identify an output file\. \fBsha256\fR computes a 256\-bit cryptographic hash of the output file and uses it as the build ID\. \fBmd5\fR and \fBsha1\fR compute the same hash but truncate it to 128 and 160 bits, respectively, before using it as the build ID\. \fBuuid\fR uses a random 128\-bit UUID\. \fB0x\fR\fIhexstring\fR uses \fIhexstring\fR\. \fBfast\fR is a synonym for \fBsha256\fR\.
+Create a \fB\.note\.gnu\.build\-id\fR section containing a byte string to uniquely identify an output file\. \fBmd5\fR and \fBsha1\fR select 128\-bit and 160\-bit digests, respectively; \fBsha256\fR and \fBfast\fR select a 256\-bit digest\. \fBmold\fR uses a BLAKE3\-based hash for all four; the names do not select the MD5 or SHA algorithms\. \fBuuid\fR uses a random 128\-bit UUID\. \fB0x\fR\fIhexstring\fR uses \fIhexstring\fR\.
 .TP
 \fB\-\-build\-id\fR
-Synonym for \fB\-\-build\-id=sha256\fR\.
+Synonym for \fB\-\-build\-id=sha1\fR\.
 .TP
 \fB\-\-no\-build\-id\fR
 Synonym for \fB\-\-build\-id=none\fR\.
@@ -556,7 +554,7 @@ If a section name is valid as a C identifier (i\.e\., it matches \fB/^[_a\-zA\-Z
 You can make these marker symbols visible from other ELF modules by passing \fB\-z start\-stop\-visibility=protected\fR\. The default is \fBhidden\fR\.
 .TP
 \fB\-z text\fR, \fB\-z notext\fR, \fB\-z textoff\fR
-\fBmold\fR by default reports an error if dynamic relocations are created in read\-only sections\. If \fB\-z notext\fR or \fB\-z textoff\fR is given, \fBmold\fR creates such dynamic relocations without reporting an error\. \fB\-z text\fR restores the default behavior\.
+By default, or if \fB\-z notext\fR or \fB\-z textoff\fR is given, \fBmold\fR creates dynamic relocations in read\-only sections without reporting an error\. \fB\-z text\fR reports an error instead\.
 .TP
 \fB\-z max\-page\-size\fR=\fInumber\fR
 Some CPU ISAs support multiple memory page sizes\. This option specifies the maximum page size that an output binary can run on\. In general, binaries built for a larger page size can run on a system with a smaller page size, but not vice versa\. The default value is 4 KiB for i386, x86\-64, and RISC\-V, and 64 KiB for ARM64\.

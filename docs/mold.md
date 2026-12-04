@@ -108,16 +108,16 @@ Unix linkers' behaviors.
 
 ### Build reproducibility
 
-`mold`'s output is deterministic. That is, if you pass the same object files
-and the same command-line options to the same version of `mold`, it is
-guaranteed that `mold` produces bit-for-bit identical output. The linker's
-internal randomness, such as the timing of thread scheduling or iteration
-orders of hash tables, doesn't affect the output.
+`mold`'s output is deterministic unless an option explicitly randomizes it,
+as `--build-id=uuid` and `--shuffle-sections` without a seed do. That is, if
+you pass the same object files, command-line options, and environment settings
+to the same version of `mold`, it is guaranteed that `mold` produces
+bit-for-bit identical output. The linker's internal randomness, such as the
+timing of thread scheduling or iteration orders of hash tables, doesn't affect
+the output.
 
-`mold` does not have any host-specific default settings, unlike the GNU
-linkers, which have some configurable values, such as system-dependent library
-search paths, hard-coded at build time. `mold` depends only on its
-command-line arguments.
+`mold` does not use the GNU linkers' build-time configurable,
+system-dependent library search paths.
 
 ## OPTION NOTATIONS
 
@@ -490,13 +490,10 @@ point symbol in a script.
   Even if `mold` succeeds in linking a main executable without undefined
   symbol errors, you may still encounter symbol lookup errors at runtime
   because some symbols that shared libraries refer to are not defined in any
-  ELF module. This occurs because `mold` ignores undefined symbols in shared
-  libraries by default.
-
-  If you pass `--no-allow-shlib-undefined`, `mold` verifies that undefined
-  symbols in shared libraries given to the linker can be resolved at
-  link-time. In other words, this converts the runtime error to a link-time
-  error.
+  ELF module. When creating an executable, `mold` verifies at link-time that
+  undefined symbols in shared libraries given to the linker can be resolved.
+  When creating a shared library, it does not. `--allow-shlib-undefined`
+  disables the verification, and `--no-allow-shlib-undefined` enables it.
 
   Note that you need to pass all shared libraries, including indirectly
   dependent ones, to the linker as arguments for `-l`. If a shared library
@@ -516,14 +513,14 @@ point symbol in a script.
 
 * `--build-id`=[ `md5` | `sha1` | `sha256` | `fast` | `uuid` | `0x`_hexstring_ | `none` ]:
   Create a `.note.gnu.build-id` section containing a byte string to uniquely
-  identify an output file. `sha256` computes a 256-bit cryptographic hash of
-  the output file and uses it as the build ID. `md5` and `sha1` compute the
-  same hash but truncate it to 128 and 160 bits, respectively, before using it
-  as the build ID. `uuid` uses a random 128-bit UUID. `0x`_hexstring_ uses
-  _hexstring_. `fast` is a synonym for `sha256`.
+  identify an output file. `md5` and `sha1` select 128-bit and 160-bit
+  digests, respectively; `sha256` and `fast` select a 256-bit digest. `mold`
+  uses a BLAKE3-based hash for all four; the names do not select the MD5 or
+  SHA algorithms. `uuid` uses a random 128-bit UUID. `0x`_hexstring_ uses
+  _hexstring_.
 
 * `--build-id`:
-  Synonym for `--build-id=sha256`.
+  Synonym for `--build-id=sha1`.
 
 * `--no-build-id`:
   Synonym for `--build-id=none`.
@@ -978,10 +975,9 @@ point symbol in a script.
   `-z start-stop-visibility=protected`. The default is `hidden`.
 
 * `-z text`, `-z notext`, `-z textoff`:
-  `mold` by default reports an error if dynamic relocations are created in
-  read-only sections. If `-z notext` or `-z textoff` is given, `mold` creates
-  such dynamic relocations without reporting an error. `-z text` restores the
-  default behavior.
+  By default, or if `-z notext` or `-z textoff` is given, `mold` creates
+  dynamic relocations in read-only sections without reporting an error.
+  `-z text` reports an error instead.
 
 * `-z max-page-size`=_number_:
   Some CPU ISAs support multiple memory page sizes. This option specifies the

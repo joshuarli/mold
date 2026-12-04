@@ -14,8 +14,9 @@ while optimizing lld. It has been in production use since 2021, and today it
 is the default linker of many large open-source projects and is used
 internally by many companies.
 
-mold supports x86-64, i386, ARM 32/64, RISC-V 32/64, PowerPC 32/64, s390x,
-LoongArch 32/64, SPARC64, m68k, and SH-4.
+mold links ELF for x86-64, i386, ARM 32/64, RISC-V 32/64, PowerPC 32/64,
+s390x, LoongArch 32/64, SPARC64, m68k, and SH-4. For x86-64 and ARM64 Apple
+targets, invoking mold as `ld64.mold` selects its Mach-O linker.
 
 ## Why does linking speed matter?
 
@@ -166,7 +167,8 @@ If you can specify an additional command line option for your compiler driver
 by modifying the build system's config files, add one of the following flags
 to use mold instead of `/usr/bin/ld`:
 
-- For Clang: pass `-fuse-ld=mold`
+- For Clang: pass `-fuse-ld=mold`. On macOS, Clang looks for `ld64.mold`;
+  the install script creates that link.
 
 - For GCC 12.1.0 or later: pass `-fuse-ld=mold`
 
@@ -267,8 +269,8 @@ GNU linker, especially when linking large programs.
 
 <details><summary>Verify that you are using mold</summary>
 
-mold leaves its identification string in the `.comment` section of an output
-file. You can print it out to verify that you are actually using mold.
+For ELF output, mold leaves its identification string in the `.comment`
+section. You can print it out to verify that you are actually using mold.
 
 ```shell
 $ readelf -p .comment <executable-file>

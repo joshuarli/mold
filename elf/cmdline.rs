@@ -159,7 +159,7 @@ Options:
     --no-quick-exit
   --relax                     Optimize instructions (default)
     --no-relax
-  --repro                     Embed input files in .repro section
+  --repro                     Archive input files in <output>.repro.tar
   --require-defined SYMBOL    Require SYMBOL be defined in the final output
   --retain-symbols-file FILE  Keep only symbols listed in FILE
   --reverse-sections          Reverse input sections in the output file
