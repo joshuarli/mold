@@ -201,6 +201,17 @@ dof_dump() {
   python3 "$(dirname "$0")"/dof-dump.py "$1"
 }
 
+# file_mode FILE...: prints each file's permission bits in octal, one per line.
+file_mode() {
+  python3 "$(dirname "$0")"/file-stat.py mode "$@"
+}
+
+# file_mtime FILE...: prints each file's modification time in seconds since the
+# epoch, one per line.
+file_mtime() {
+  python3 "$(dirname "$0")"/file-stat.py mtime "$@"
+}
+
 skip() {
   echo skipped
   trap - EXIT

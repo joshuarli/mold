@@ -57,8 +57,8 @@ EOF
 for min in 15.0 14.0; do
   not $CC --ld-path=$mold -o $t/exe $t/b.o $t/a.o -framework Foundation \
     -mmacosx-version-min=$min 2> $t/log
-  grep -q "text-relocation in '_ptr' (.*/a.o) to '\(LCR1\|__DATA,__objc_classrefs+0x0\)'" $t/log
-  grep -q "text-relocation in '_ptr'+0x8 (.*/a.o) to '\(LCR2\|__DATA,__objc_classrefs+0x8\)'" $t/log
+  grep -Eq "text-relocation in '_ptr' \(.*/a.o\) to '(LCR1|__DATA,__objc_classrefs[+]0x0)'" $t/log
+  grep -Eq "text-relocation in '_ptr'[+]0x8 \(.*/a.o\) to '(LCR2|__DATA,__objc_classrefs[+]0x8)'" $t/log
 done
 
 # So is one to a slot coalesced into an equal one, in an object without

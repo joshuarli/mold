@@ -23,8 +23,8 @@ link -mark_dead_strippable_dylib -force_symbols_weak_list $t/list -U _x -undefin
 warnings
 {
   echo '-segaddr __FOO used more than once'
-  echo '-no_pie is deprecated when targeting new OS versions'
-  [ $arm64 ] && echo '-no_pie ignored for arm64*'
+  printf '%s\n' '-no_pie is deprecated when targeting new OS versions'
+  [ $arm64 ] && printf '%s\n' '-no_pie ignored for arm64*'
   echo 'alignment for -segalign 0x5000 is not a power of two, using 0x4000'
   echo '-seg_page_size for __DATA is not a power of two, rounding down to 0x4000'
   echo '-pagezero_size not aligned, rounded up to: 0x4000, use -segalign to change the alignment'

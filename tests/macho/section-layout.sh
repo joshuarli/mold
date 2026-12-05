@@ -2,7 +2,7 @@
 source "$(dirname "$0")"/common.inc
 
 # Section order and alignment in a final image.
-sections() { otool -l $1 | grep -E '^\s*sectname' | awk '{print $2}' | tr '\n' ' '; }
+sections() { otool -l $1 | grep -E '^[[:space:]]*sectname' | awk '{print $2}' | tr '\n' ' '; }
 align() { otool -l $1 | grep -A8 "sectname $2\$" | grep align | head -1 | awk '{print $2}'; }
 
 # Code leads each segment and zero fill closes it: the input's __bss,

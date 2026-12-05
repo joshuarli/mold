@@ -22,7 +22,7 @@ $OBJDUMP -d $t/a.o | grep -A1 '<high>:' | not grep -E 'bti\s+c'
 $CC -B. -static -nostdlib -o $t/exe1 $t/a.o \
   -Wl,--section-start=.low=0x10000000,--section-start=.high=0x20000000
 readelf -n $t/exe1 | grep 'AArch64 feature: BTI'
-$OBJDUMP -d -j .high $t/exe1 | grep -A1 -E 'bti\s+c' | grep -E 'b\s+20000000 <high>'
+$OBJDUMP -d -j .high $t/exe1 | grep -A1 -E 'bti[[:space:]]+c' | grep -E 'b[[:space:]]+20000000 <high>'
 $QEMU $t/exe1
 
 $CC -mbranch-protection=none -O2 -c -o $t/b.o $t/a.c

@@ -29,7 +29,7 @@ for opts in "-L$t/lib -Wl,-no_merge-lfoo|-L$t/lib -Wl,-reexport-lfoo" \
   $CC --ld-path=$mold -o $t/y/exe $t/main.o ${opts#*|} \
     -Wl,-rpath,@loader_path/../lib -Wl,-rpath,@loader_path/../Frameworks
   cmp $t/x/exe $t/y/exe
-  otool -L $t/x/exe | grep -q 'foo.dylib .*reexport)\|Foo .*reexport)'
+  otool -L $t/x/exe | grep -Eq 'foo.dylib .*reexport\)|Foo .*reexport\)'
   [ "$($RUN $t/x/exe)" = 3 ]
 done
 

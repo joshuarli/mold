@@ -17,7 +17,8 @@ cat <<EOF | $CC -c -o $t/b.o -x assembler -
 .quad init2
 EOF
 
-sed -i'' -e 's/init_xxxxx/init_array/g' $t/b.o
+sed -e 's/init_xxxxx/init_array/g' $t/b.o > $t/b.o.tmp
+mv $t/b.o.tmp $t/b.o
 
 cat <<EOF | $CC -c -o $t/c.o -xc -
 #include <stdio.h>

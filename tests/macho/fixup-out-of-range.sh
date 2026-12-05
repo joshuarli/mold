@@ -33,10 +33,10 @@ hex='0x[0-9A-F]{9}'
 if [ $ARCH = arm64 ]; then
   fixup adrp '  adrp x0, _x@PAGE
   add x0, x0, _x@PAGEOFF'
-  grep -Eq "$t/adrp.o: start\+0x0: ADRP out of range, from $hex to 0x200000000 \('_x'\)" $t/adrp.log
+  grep -Eq "$t/adrp.o: start[+]0x0: ADRP out of range, from $hex to 0x200000000 \('_x'\)" $t/adrp.log
 
   fixup adrp2 '  adrp x0, _y@PAGE+16'
-  grep -Eq "$t/adrp2.o: start\+0x0: ADRP out of range, from $hex to 0x200000018 \('_y'\)" $t/adrp2.log
+  grep -Eq "$t/adrp2.o: start[+]0x0: ADRP out of range, from $hex to 0x200000018 \('_y'\)" $t/adrp2.log
 
   # Back up to 4 GiB, which the immediate holds: from __TEXT at
   # 0x100000000 to the page of address 0. (ld-prime refuses that page.)
@@ -58,17 +58,17 @@ EOF
   done
 
   fixup bl '  bl _far'
-  grep -Eq "$t/bl.o: start\+0x0: B/BL out of range \(displacement=[0-9]+, max is \+/-128MB\), from $hex to 0x300000000 \('_far'\)" $t/bl.log
+  grep -Eq "$t/bl.o: start[+]0x0: B/BL out of range \(displacement=[0-9]+, max is [+]/-128MB\), from $hex to 0x300000000 \('_far'\)" $t/bl.log
 else
   fixup rip '  nop
   movl _x(%rip), %eax'
-  grep -Eq "$t/rip.o: start\+0x3: 32-bit RIP-relative reference out of range \(displacement=[0-9]+, max is \+/-2GB\), from $hex to 0x200000000 \('_x'\)" $t/rip.log
+  grep -Eq "$t/rip.o: start[+]0x3: 32-bit RIP-relative reference out of range \(displacement=[0-9]+, max is [+]/-2GB\), from $hex to 0x200000000 \('_x'\)" $t/rip.log
 
   fixup rip1 '  movb $2, _y(%rip)'
-  grep -Eq "$t/rip1.o: start\+0x2: .* to 0x200000008 \('_y'\)" $t/rip1.log
+  grep -Eq "$t/rip1.o: start[+]0x2: .* to 0x200000008 \('_y'\)" $t/rip1.log
 
   fixup call '  call _far'
-  grep -Eq "$t/call.o: start\+0x1: .* to 0x300000000 \('_far'\)" $t/call.log
+  grep -Eq "$t/call.o: start[+]0x1: .* to 0x300000000 \('_far'\)" $t/call.log
 
   # Reaching back is a negative displacement.
   cat <<EOF | $CC -o $t/back.o -c -xassembler -
@@ -83,7 +83,7 @@ _x: .long 1
 EOF
   not $mold -arch $ARCH -platform_version ${PLATFORM_VERSION:-macos 14.0 14.0} -static -e start \
     -segaddr __TEXT 0x300000000 -segaddr __DATA 0x200000000 $t/back.o -o $t/back 2> $t/back.log
-  grep -Eq "displacement=-[0-9]+, max is \+/-2GB\), from 0x300000[0-9A-F]{3} to 0x200000000 \('_x'\)" $t/back.log
+  grep -Eq "displacement=-[0-9]+, max is [+]/-2GB\), from 0x300000[0-9A-F]{3} to 0x200000000 \('_x'\)" $t/back.log
 fi
 
 # A load of an import goes through its GOT slot, named after it.
@@ -111,7 +111,7 @@ EOF
 not $mold -arch $ARCH -platform_version ${PLATFORM_VERSION:-macos 14.0 14.0} -syslibroot "$SDK" -dylib \
   -o $t/got.dylib $t/got.o $t/libext.dylib -lSystem \
   -segaddr __DATA_CONST 0x200000000 -segaddr __DATA 0x210000000 2> $t/got.log
-grep -Eq "$t/got.o: _f\+0x[03]: .* to 0x200000000 \('_ext'\)" $t/got.log
+grep -Eq "$t/got.o: _f[+]0x[03]: .* to 0x200000000 \('_ext'\)" $t/got.log
 
 # So is each stub's out of reach of its pointer, named after its
 # symbol. (ld-prime reports the first stub's only, as a subsection of
@@ -207,9 +207,9 @@ _late2:
 EOF
 not $mold -arch $ARCH -platform_version ${PLATFORM_VERSION:-macos 14.0 14.0} -syslibroot "$SDK" \
   -o $t/late $t/late.o $t/libext2.dylib -lSystem -segaddr __LATE $late $islands 2> $t/late.log
-grep -Eq "$t/late.o: _late\+0x[01]: .* \('_extf'\)" $t/late.log
+grep -Eq "$t/late.o: _late[+]0x[01]: .* \('_extf'\)" $t/late.log
 
 not $mold -arch $ARCH -platform_version ${PLATFORM_VERSION:-macos 14.0 14.0} -syslibroot "$SDK" -dylib \
   -o $t/late.dylib $t/late.o $t/libext2.dylib -lSystem -segaddr __LATE $late $islands \
   2> $t/late.log
-grep -Eq "$t/late.o: _late2\+0x[01]: .* \('_wk'\)" $t/late.log
+grep -Eq "$t/late.o: _late2[+]0x[01]: .* \('_wk'\)" $t/late.log

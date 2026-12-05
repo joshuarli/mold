@@ -18,11 +18,11 @@ EOF
 
 ./mold -m armelfb_linux_eabi -r -o $t/b.o $t/a.o
 readelf -h $t/b.o | not grep BE8
-$OBJDUMP -d $t/b.o | grep -E 'mov\s+r7, #1'
+$OBJDUMP -d $t/b.o | grep -E 'mov[[:space:]]+r7, #1'
 
 ./mold -m armelfb_linux_eabi -r --be8 -o $t/c.o $t/a.o
 readelf -h $t/c.o | not grep BE8
-$OBJDUMP -d $t/c.o | grep -E 'mov\s+r7, #1'
+$OBJDUMP -d $t/c.o | grep -E 'mov[[:space:]]+r7, #1'
 
 ./mold -o $t/exe $t/c.o
 readelf -h $t/exe | grep BE8

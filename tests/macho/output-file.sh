@@ -16,11 +16,11 @@ $mold -r -arch $ARCH $t/a.o -o /dev/null
 
 rm -f $t/exe $t/r.o $t/lib.dylib
 (umask 022; link -o $t/exe; link -dylib -o $t/lib.dylib; $mold -r -arch $ARCH $t/a.o -o $t/r.o)
-[ "$(stat -f %Lp $t/exe $t/lib.dylib $t/r.o | tr '\n' ' ')" = '755 755 644 ' ]
+[ "$(file_mode $t/exe $t/lib.dylib $t/r.o | tr '\n' ' ')" = '755 755 644 ' ]
 (umask 027; link -o $t/exe; $mold -r -arch $ARCH $t/a.o -o $t/r.o)
-[ "$(stat -f %Lp $t/exe $t/r.o | tr '\n' ' ')" = '750 640 ' ]
+[ "$(file_mode $t/exe $t/r.o | tr '\n' ' ')" = '750 640 ' ]
 (umask 0; link -o $t/exe; $mold -r -arch $ARCH $t/a.o -o $t/r.o)
-[ "$(stat -f %Lp $t/exe $t/r.o | tr '\n' ' ')" = '777 644 ' ]
+[ "$(file_mode $t/exe $t/r.o | tr '\n' ' ')" = '777 644 ' ]
 
 # A hard link to the old file keeps the old contents.
 echo old > $t/old
@@ -35,7 +35,7 @@ chmod 600 $t/dir/out
 chmod 555 $t/dir
 link -o $t/dir/out
 chmod 755 $t/dir
-[ "$(stat -f %Lp $t/dir/out)" = 600 ]
+[ "$(file_mode $t/dir/out)" = 600 ]
 otool -h $t/dir/out | grep -q 0x
 
 rm -f $t/fifo

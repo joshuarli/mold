@@ -20,5 +20,5 @@ EOF
 # no __literal4/8/16 sections).
 $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o
 objdump -h $t/exe > $t/sections
-grep -Eq ' __const\s+00000008\s' $t/sections
+grep -Eq ' __const[[:space:]]+00000008[[:space:]]' $t/sections
 not grep -q '__literal8' $t/sections

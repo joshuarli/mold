@@ -17,5 +17,5 @@ EOF
 
 $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o -Wl,--print-dependencies > $t/log
 
-grep -Eq '/a\.o\s.*libSystem\S+\su\s_printf' $t/log
-grep -Eq '/b\.o\s.*a\.o\su\s_hello' $t/log
+grep -Eq '/a\.o[[:space:]].*libSystem[^[:space:]]+[[:space:]]u[[:space:]]_printf' $t/log
+grep -Eq '/b\.o[[:space:]].*a\.o[[:space:]]u[[:space:]]_hello' $t/log

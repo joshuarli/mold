@@ -8,4 +8,4 @@ $CC -B. -o $t/exe $t/a.o
 readelf --dynamic $t/exe | grep -E 'Shared library:.*\blibc\b'
 
 readelf -W --dyn-syms --use-dynamic $t/exe |
-  grep -E 'FUNC\s+GLOBAL\s+DEFAULT.*UND\s+__libc_start'
+  grep -E 'FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT.*UND[[:space:]]+__libc_start'

@@ -5,7 +5,7 @@
 test_cflags -flto || skip
 
 # Create a fake LLVM bitcode file
-echo -e 'BC\xc0\xde' > $t/a.o
+printf 'BC\300\336\n' > $t/a.o
 
 rm -f $t/b.a
 ar rc $t/b.a $t/a.o

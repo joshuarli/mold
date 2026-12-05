@@ -18,7 +18,8 @@ int main() {
 EOF
 
 $CC -B. -static -Wl,--filler,0xfe -o $t/exe1 $t/a.o
-sed -i -e 's/--filler 0xfe/--filler 0x00/' $t/exe1
+sed -e 's/--filler 0xfe/--filler 0x00/' $t/exe1 > $t/exe1.tmp
+mv $t/exe1.tmp $t/exe1
 od -x $t/exe1 > $t/txt1
 
 $CC -B. -static -Wl,--filler,0x00 -o $t/exe2 $t/a.o

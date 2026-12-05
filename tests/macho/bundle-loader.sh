@@ -33,7 +33,7 @@ $CC --ld-path=$mold -bundle -o $t/plugin.bundle $t/plugin.o -Wl,-bundle_loader,$
 otool -L $t/plugin.bundle > $t/libs
 not grep -q host $t/libs
 nm -m $t/plugin.bundle | grep 'undefined.*_host_func (from executable)'
-dyld_info -fixups $t/plugin.bundle | grep '_host_func\|_host_value'
+dyld_info -fixups $t/plugin.bundle | grep -E '_host_func|_host_value'
 
 $RUN $t/host $t/plugin.bundle | grep '^461$'
 
