@@ -37,7 +37,7 @@ jobs:
       - name: Install Podman
         run: sudo apt-get update && sudo apt-get install -y podman
       # dist.sh builds inside an Alpine container and writes
-      # dist/mold-<version>-<arch>-linux-musl.tar.gz.
+      # dist/mold-<version>-<arch>-linux-musl.tar.xz.
       - name: Build
         run: ./dist.sh ${{ matrix.arch }}-musl
       - name: Check musl dependencies and run on Ubuntu
@@ -45,7 +45,7 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: mold-${{ matrix.arch }}-linux-musl
-          path: dist/mold-*-linux-musl.tar.gz
+          path: dist/mold-*-linux-musl.tar.xz
           if-no-files-found: error
 
   release:
@@ -64,7 +64,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Generate checksums
-        run: cd dist && sha256sum -- *.tar.gz > checksums
+        run: cd dist && sha256sum -- *.tar.xz > checksums
       - name: Create pre-release
         env:
           GH_TOKEN: ${{ github.token }}
