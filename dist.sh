@@ -1,10 +1,10 @@
 #!/bin/bash
 #
 # This script creates a mold binary distribution. The output is written to
-# the `dist` directory as `mold-$version-$arch-linux.tar.gz` (e.g.
-# `mold-2.42.0-x86_64-linux.tar.gz`). The builds for musl-based systems,
+# the `dist` directory as `mold-$version-$arch-linux.tar.xz` (e.g.
+# `mold-2.42.0-x86_64-linux.tar.xz`). The builds for musl-based systems,
 # `x86_64-musl` and `aarch64-musl`, are written as
-# `mold-$version-$arch-linux-musl.tar.gz` instead.
+# `mold-$version-$arch-linux-musl.tar.xz` instead.
 #
 # This script aims to produce reproducible outputs. The container images,
 # Rust toolchain, Cargo dependencies and file timestamps are pinned so that
@@ -46,7 +46,7 @@ cd "$(dirname "$0")"
 
 if [ "${1-}" = --verify-musl ]; then
   mkdir -p dist/verify-musl
-  tar -xzf dist/mold-*-linux-musl.tar.gz -C dist/verify-musl
+  tar -xJf dist/mold-*-linux-musl.tar.xz -C dist/verify-musl
   readelf -d dist/verify-musl/mold-*/bin/mold > dist/verify-musl/dynamic
   awk '/\(NEEDED\)/ { print; if ($NF !~ /^\[(libc\.musl-[^]]+\.so\.1|ld-musl-[^]]+\.so\.1)\]$/) bad = 1; seen = 1 } END { exit (!seen || bad) }' dist/verify-musl/dynamic
   root=$(pwd)
@@ -266,6 +266,8 @@ if [ "$OS" = linux-musl ]; then
 fi
 find "$stage" -print | xargs touch --no-dereference --date="@$SOURCE_DATE_EPOCH"
 cd /build
-find "$DEST" -print | sort | tar -cf - --no-recursion --files-from=- | gzip -9nc > "/dist/$DEST.tar.gz"
-sha256sum "/dist/$DEST.tar.gz"
+find "$DEST" -print | sort | tar -cf "/dist/$DEST.tar" --no-recursion --files-from=-
 '
+
+xz -9e -T1 -f "dist/$dest.tar"
+sha256sum "dist/$dest.tar.xz"
