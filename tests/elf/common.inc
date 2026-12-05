@@ -121,6 +121,12 @@ on_qemu() {
   [ "$QEMU" != '' ]
 }
 
+# wait_for_lock FILE: returns once no process holds an flock on FILE, as mold
+# does while it writes a separate debug file in the background.
+wait_for_lock() {
+  python3 "$(dirname "$0")"/wait-for-lock.py "$1"
+}
+
 skip() {
   echo skipped
   trap - EXIT

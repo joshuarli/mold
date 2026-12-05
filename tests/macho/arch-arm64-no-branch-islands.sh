@@ -56,5 +56,5 @@ _pad2:
 EOF
 
 not $CC --ld-path=$mold -o $t/exe2 $t/main.o $t/pad2.o $t/far.o -Wl,-no_branch_islands 2> $t/log
-grep -Eq "$t/main.o: _main\+0x[0-9a-f]+: B/BL out of range \(displacement=[0-9]+, max is \+/-128MB\), from 0x[0-9A-F]+ to 0x[0-9A-F]+ \('_far'\)" $t/log
+grep -Eq "$t/main.o: _main[+]0x[0-9a-f]+: B/BL out of range \(displacement=[0-9]+, max is [+]/-128MB\), from 0x[0-9A-F]+ to 0x[0-9A-F]+ \('_far'\)" $t/log
 rm -f $t/pad.o $t/pad2.o $t/exe

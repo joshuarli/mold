@@ -26,7 +26,7 @@ EOF
 
 segments() {
   otool -l $1 | grep -A1 '^  sectname' | awk '/sectname/ {s=$2} /segname/ {print $2 "," s}' |
-    grep '__objc_selrefs\|__objc_protorefs\|__objc_classrefs\|__objc_superrefs\|__objc_data\|,__data' |
+    grep -E '__objc_selrefs|__objc_protorefs|__objc_classrefs|__objc_superrefs|__objc_data|,__data' |
     sort | tr '\n' ' '
 }
 

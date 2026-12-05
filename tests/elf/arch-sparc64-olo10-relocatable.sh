@@ -27,4 +27,4 @@ $CC -B. -no-pie -o $t/exe1 $t/c.o $t/b.o
 $QEMU $t/exe1 | grep '^3$'
 
 $CC -B. -no-pie -o $t/exe2 $t/a.o $t/b.o -Wl,--emit-relocs
-readelf -r $t/exe2 | grep -E 'R_SPARC_OLO10 +[0-9a-f]+ var \+ 0 \+ 8$'
+readelf -r $t/exe2 | grep -E 'R_SPARC_OLO10 +[0-9a-f]+ var [+] 0 [+] 8$'

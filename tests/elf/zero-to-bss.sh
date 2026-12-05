@@ -15,11 +15,11 @@ int main() {
 EOF
 
 $CC -B. -o $t/exe1 $t/a.o
-readelf -WS $t/exe1 | grep -E '.zero\s+PROGBITS'
-readelf -WS $t/exe1 | grep -E '.const\s+PROGBITS'
+readelf -WS $t/exe1 | grep -E '.zero[[:space:]]+PROGBITS'
+readelf -WS $t/exe1 | grep -E '.const[[:space:]]+PROGBITS'
 $QEMU $t/exe1 | grep Hello
 
 $CC -B. -o $t/exe2 $t/a.o -Wl,--zero-to-bss
-readelf -WS $t/exe2 | grep -E '.zero\s+NOBITS'
-readelf -WS $t/exe2 | grep -E '.const\s+PROGBITS'
+readelf -WS $t/exe2 | grep -E '.zero[[:space:]]+NOBITS'
+readelf -WS $t/exe2 | grep -E '.const[[:space:]]+PROGBITS'
 $QEMU $t/exe2 | grep Hello

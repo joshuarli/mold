@@ -24,8 +24,8 @@ $CC -B. -o $t/exe2 $t/a.o -no-pie \
   -Wl,--section-order='=0x200000 EHDR RODATA =0x300000 PHDR =0x400000 .fn2 TEXT DATA BSS'
 
 readelf -SW $t/exe2 | grep '\.fn2 .*00400000'
-readelf -sW $t/exe2 | grep -E ': 0+200000\s.*\s__ehdr_start$'
-readelf -W --segments $t/exe2 | grep -E 'PHDR\s.*0x0+300000\s'
+readelf -sW $t/exe2 | grep -E ': 0+200000[[:space:]].*[[:space:]]__ehdr_start$'
+readelf -W --segments $t/exe2 | grep -E 'PHDR[[:space:]].*0x0+300000[[:space:]]'
 
 
 $CC -B. -o $t/exe3 $t/a.o -no-pie \

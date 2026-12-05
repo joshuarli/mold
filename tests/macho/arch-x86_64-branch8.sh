@@ -57,7 +57,7 @@ _g:
 EOF
 python3 $t/patch.py $t/f.o $t/f1.o
 not $CC --ld-path=$mold -o $t/exe $t/f1.o 2> $t/log
-grep -Eq "$t/f1.o: _main\+0x6: 8-bit branch out of range \(displacement=306, max is \+/-127\), from 0x[0-9A-F]+ to 0x[0-9A-F]+ \('_g'\)" $t/log
+grep -Eq "$t/f1.o: _main[+]0x6: 8-bit branch out of range \(displacement=306, max is [+]/-127\), from 0x[0-9A-F]+ to 0x[0-9A-F]+ \('_g'\)" $t/log
 
 cat <<EOF | $CC -o $t/ext.o -c -xc -
 int ext = 42;

@@ -13,8 +13,8 @@ ar rcs $t/libam.a $t/am.o
 echo 'int am(void); int main(void) { return am(); }' | $CC -o $t/main.o -c -g -xc -
 
 osos() { nm -ap $1 | awk '$5 == "OSO" { printf "%s ", $1 }'; }
-member=$(printf '%016x' $(stat -f %m $t/am.o))
-object=$(printf '%016x' $(stat -f %m $t/main.o))
+member=$(printf '%016x' $(file_mtime $t/am.o))
+object=$(printf '%016x' $(file_mtime $t/main.o))
 
 $CC --ld-path=$mold -o $t/exe $t/main.o $t/libam.a
 [ "$(osos $t/exe)" = "$object $member " ]

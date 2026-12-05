@@ -46,7 +46,7 @@ thinlink() { $CC -flto=thin --ld-path=$mold -o $t/exe $t/c.o $t/d.o "$@"; }
 thinlink -Wl,-cache_path_lto,$t/cache,-prune_interval_lto,-1,-prune_after_lto,3600 \
   -Wl,-max_relative_cache_size_lto,50
 $RUN $t/exe | grep -q '^42$'
-[ "$(stat -f %Lp $t/cache)" = 700 ]
+[ "$(file_mode $t/cache)" = 700 ]
 ls $t/cache | grep -q '^llvmcache-'
 thinlink -Wl,-cache_path_lto,$t/cache
 $RUN $t/exe | grep -q '^42$'

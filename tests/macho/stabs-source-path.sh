@@ -41,5 +41,5 @@ grep -A1 " SO $dir/sub/\$" $t/stabs | grep -q ' SO f1.c$'
 grep -A1 ' SO \./sub/$' $t/stabs | grep -q ' SO f3.c$'
 grep -A1 ' SO //$' $t/stabs | grep -q ' SO f4.c$'
 grep -q " OSO $dir/libfat.a(a-$ARCH.o)\$" $t/stabs
-mtime=$(printf '%016x' $(stat -f %m $t/fat.o))
+mtime=$(printf '%016x' $(file_mtime $t/fat.o))
 grep -q "^$mtime OSO $dir/fat.o\$" $t/stabs

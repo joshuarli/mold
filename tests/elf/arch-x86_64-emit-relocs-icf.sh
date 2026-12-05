@@ -50,5 +50,5 @@ $CC -B. -o $t/exe $t/a.o $t/b.o -Wl,--icf=all,--emit-relocs
 $QEMU $t/exe | grep '^1 2 1$'
 
 readelf -rW $t/exe > $t/log
-[ $(grep -Ec 'R_X86_64_PC32 +[0-9a-f]+ \.gcc_except_table \+ 0$' $t/log) = 2 ]
+[ $(grep -Ec 'R_X86_64_PC32 +[0-9a-f]+ \.gcc_except_table [+] 0$' $t/log) = 2 ]
 [ $(grep -Ec 'R_X86_64_PC32 +[0-9a-f]+ \.gcc_except_table - 4$' $t/log) = 2 ]

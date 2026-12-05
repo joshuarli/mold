@@ -27,7 +27,7 @@ $CC -c -o $t/a.o $t/a.c -I$t -g
 $CC -B. -o $t/exe1 $t/a.o -Wl,--separate-debug-file,--gdb-index -L$t -lret
 readelf -SW $t/exe1 | grep -F .gnu_debuglink
 
-flock $t/exe1.dbg true
+wait_for_lock $t/exe1.dbg
 readelf -SW $t/exe1.dbg | grep -F .gdb_index
 gdb $t/exe1 -ex 'list main' -ex 'quit' | grep -F return1
 
@@ -44,7 +44,7 @@ $CC -c -o $t/a.o $t/a.c -g -I$t
 $CC -B. -o $t/exe2 $t/a.o -Wl,--separate-debug-file,--no-build-id -L$t -lret
 readelf -SW $t/exe2 | grep -F .gnu_debuglink
 
-flock $t/exe2.dbg true
+wait_for_lock $t/exe2.dbg
 gdb $t/exe2 -ex 'list main' -ex 'quit' | grep -F return1
 
 
@@ -52,6 +52,6 @@ $CC -c -o $t/a.o $t/a.c -g -I$t
 $CC -B. -o $t/exe3 $t/a.o -Wl,--separate-debug-file,--compress-debug-sections=zlib -L$t -lret
 readelf -SW $t/exe3 | grep -F .gnu_debuglink
 
-flock $t/exe3.dbg true
+wait_for_lock $t/exe3.dbg
 readelf -W --sections $t/exe3.dbg | grep '\.debug_info .*C'
 gdb $t/exe3 -ex 'list main' -ex 'quit' | grep -F return1

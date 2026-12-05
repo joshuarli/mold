@@ -67,7 +67,7 @@ grep -qF "$msg" $t/log
 echo '__attribute__((weak)) int w(void) { return 1; }' | $CC -o $t/w.o -c -xc -
 $CC --ld-path=$mold -shared -o $t/w.dylib $t/w.o -lz -Wl,-warn_unused_dylibs \
   -Wl,-warn_weak_exports 2> $t/log
-grep -v '^+' $t/log | grep -o 'linking with\|weak external symbol' > $t/order
+grep -v '^+' $t/log | grep -oE 'linking with|weak external symbol' > $t/order
 [ "$(tr '\n' , < $t/order)" = 'linking with,weak external symbol,' ]
 not $CC --ld-path=$mold -shared -o $t/w.dylib $t/w.o -lz -Wl,-warn_unused_dylibs \
   -Wl,-no_weak_exports 2> $t/log

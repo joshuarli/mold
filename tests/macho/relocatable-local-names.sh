@@ -22,7 +22,7 @@ const char *f3(void) { return p; }
 EOF2
 $mold -r -arch $ARCH -o $t/r.o $t/a.o
 locals() {
-  nm -m $1 | grep ' non-external ' | grep -v '__objc_imageinfo\|__compact_unwind' |
+  nm -m $1 | grep ' non-external ' | grep -Ev '__objc_imageinfo|__compact_unwind' |
     cut -c18- | sed 's/\[no dead strip\] //' | sort
 }
 locals $t/a.o > $t/locals-a

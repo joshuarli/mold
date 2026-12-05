@@ -48,8 +48,8 @@ for obj in a a2; do
   for in in $obj r$obj; do
     $CC --ld-path=$mold -shared -o $t/$in.dylib $t/$in.o
     objdump -h $t/$in.dylib > $t/sect$in
-    grep -Eq ' __cstring\s+00000014\s' $t/sect$in
-    grep -Eq ' __const\s+00000020\s' $t/sect$in
+    grep -Eq ' __cstring[[:space:]]+00000014[[:space:]]' $t/sect$in
+    grep -Eq ' __const[[:space:]]+00000020[[:space:]]' $t/sect$in
   done
 done
 
@@ -74,6 +74,6 @@ $mold -arch $ARCH -r $t/a2.o $t/b.o -o $t/rab.o
 for in in "$t/a2.o $t/b.o" $t/rab.o; do
   $CC --ld-path=$mold -shared -o $t/c.dylib $in
   objdump -h $t/c.dylib > $t/sectc
-  grep -Eq ' __cstring\s+0000001a\s' $t/sectc
-  grep -Eq ' __const\s+00000028\s' $t/sectc
+  grep -Eq ' __cstring[[:space:]]+0000001a[[:space:]]' $t/sectc
+  grep -Eq ' __const[[:space:]]+00000028[[:space:]]' $t/sectc
 done

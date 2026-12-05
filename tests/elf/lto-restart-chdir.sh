@@ -42,7 +42,7 @@ void _start() {}
 EOF
 
 mkdir -p $t/dir
-echo -e 'BC\xc0\xde' > $t/dir/b.bc
+printf 'BC\300\336\n' > $t/dir/b.bc
 rm -f $t/dir/exe
 
 ./mold -C $t/dir -plugin $PWD/$t/plugin.so $PWD/$t/a.o b.bc -o exe
