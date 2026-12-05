@@ -2,7 +2,7 @@
 
 .PHONY: help
 help:
-	@printf '%s\n' 'make clean: remove local build outputs'
+	@printf '%s\n' 'make test: run the unit tests and the integration tests for the host and installed cross targets' 'make clean: remove local build outputs'
 
 .PHONY: clean
 clean:
@@ -12,3 +12,7 @@ clean:
 	  fi; \
 	done
 	rm -rf -- ./target ./dist
+
+.PHONY: test
+test:
+	cargo test --locked -p mold-common -p mold-elf -p mold-tests -p mold --lib --test integration
