@@ -60,7 +60,7 @@ use crate::arch::Target;
 use crate::chunks::{self, ChunkId};
 use crate::context::Context;
 use crate::elf::*;
-use crate::input_files::{FileId, SymbolEditor};
+use crate::input_files::FileId;
 use crate::input_sections::{InputSection, RelocDelta, r_delta};
 use crate::symbol::Symbol;
 
@@ -119,15 +119,16 @@ pub fn shrink_sections<E: Target>(ctx: &mut Context<E>) {
         }
     });
 
-    // Fix symbol values.
+    // A reference to foo and a definition of foo@@VER in the same file
+    // share a Symbol. Adjust its value only at the defining entry.
     {
         let Context { objs, symbols, .. } = ctx;
-        let editor = SymbolEditor::new(symbols.as_mut_slice());
+        let editor = symbols.editor();
         objs.par_iter().for_each(|file| {
             let file_id = FileId::Obj(file.id());
-            for &id in &file.base.symbols {
+            for (i, &id) in file.base.symbols.iter().enumerate() {
                 editor.with_symbol(id, |sym| {
-                    if sym.file() != Some(file_id) {
+                    if sym.file() != Some(file_id) || sym.sym_idx() as usize != i {
                         return;
                     }
                     let Some(section) = sym.input_section() else {

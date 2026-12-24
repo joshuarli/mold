@@ -11,16 +11,19 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use mold_common::mapped_file::MappedFile;
 use mold_common::perf::Timers;
+use mold_common::symbol_map::Bins;
 use mold_common::worker_local::WorkerLocal;
 
 use crate::arch::Target;
 use crate::chunks::build_id::BuildIdSection;
 use crate::chunks::comdat_group::ComdatGroupSection;
+use crate::chunks::compacted::CompactedSection;
 use crate::chunks::compressed::CompressedSection;
 use crate::chunks::copyrel::CopyrelSection;
 use crate::chunks::dynstr::DynstrSection;
 use crate::chunks::dynsym::DynsymSection;
 use crate::chunks::eh_frame_hdr::EhFrameHdrSection;
+use crate::chunks::gnu_attributes::GnuAttributesSection;
 use crate::chunks::gnu_debuglink::GnuDebuglinkSection;
 use crate::chunks::gnu_hash::GnuHashSection;
 use crate::chunks::got::GotSection;
@@ -43,8 +46,8 @@ use crate::input_files::{FileId, FileList, InputFile, ObjId, ObjectFile, SharedF
 use crate::input_sections::{
     FragmentRef, InputSection, InputSectionId, SectionFragment, SectionRef,
 };
-use crate::linker_script::{DynamicPattern, VersionPattern};
-use crate::symbol::{Bins, Symbol, SymbolChunkId, SymbolId, SymbolSlot, SymbolTable};
+use crate::linker_script::{DynamicPattern, Provide, VersionPattern};
+use crate::symbol::{Symbol, SymbolChunkId, SymbolId, SymbolSlot, SymbolTable};
 
 // Keep immutable and mutable chunk lookups in the same static match.
 macro_rules! chunk_header {
@@ -84,6 +87,7 @@ macro_rules! chunk_header {
             ChunkId::BuildId => &$($mutable)? $ctx.buildid.$borrow().expect("chunk does not exist").hdr,
             ChunkId::NotePackage => &$($mutable)? $ctx.note_package,
             ChunkId::NoteProperty => &$($mutable)? $ctx.note_property.$borrow().expect("chunk does not exist").hdr,
+            ChunkId::GnuAttributes => &$($mutable)? $ctx.gnu_attributes.$borrow().expect("chunk does not exist").hdr,
             ChunkId::RiscvAttributes => &$($mutable)? $ctx.riscv_attributes.$borrow().expect("chunk does not exist").hdr,
             ChunkId::ArmExidx => &$($mutable)? $ctx.arm_exidx.$borrow().expect("chunk does not exist").hdr,
             ChunkId::Ppc64SaveRestore => $ctx
@@ -97,6 +101,7 @@ macro_rules! chunk_header {
             ChunkId::Merged(id) => &$($mutable)? $ctx.merged_sections[id.index()].hdr,
             ChunkId::Reloc(i) => &$($mutable)? $ctx.reloc_sections[i as usize].hdr,
             ChunkId::ComdatGroup(i) => &$($mutable)? $ctx.comdat_group_sections[i as usize].hdr,
+            ChunkId::Compacted(i) => &$($mutable)? $ctx.compacted_sections[i as usize].hdr,
             ChunkId::Compressed(i) => &$($mutable)? $ctx.compressed_sections[i as usize].hdr,
             ChunkId::Placeholder(i) => &$($mutable)? $ctx.placeholders[i as usize],
         }
@@ -185,14 +190,19 @@ pub struct Context<E: Target> {
     /// only be checked if the set of libraries is complete.
     pub dso_sonames: HashSet<&'static [u8]>,
 
+    // Archive definitions that preempted IR definitions (LDPR_PREEMPTED_REG).
+    pub lto_archive_defs: Mutex<Vec<(ObjId, u32)>>,
+
     pub lto_file_priority: u32,
 
     pub internal_obj: Option<ObjId>,
 
+    pub e_flags: u32,
     pub output_sections: Vec<OutputSection<E>>,
     pub merged_sections: Vec<MergedSection<E>>,
     pub reloc_sections: Vec<RelocSection<E>>,
     pub comdat_group_sections: Vec<ComdatGroupSection<E>>,
+    pub compacted_sections: Vec<CompactedSection<E>>,
     pub compressed_sections: Vec<CompressedSection<E>>,
     pub placeholders: Vec<ChunkHeader<E>>,
 
@@ -238,6 +248,7 @@ pub struct Context<E: Target> {
 
     // Target-specific context members
     pub note_property: Option<NotePropertySection<E>>,
+    pub gnu_attributes: Option<GnuAttributesSection<E>>,
     pub riscv_attributes: Option<RiscvAttributesSection<E>>,
     pub arm_exidx: Option<crate::chunks::arm_exidx::ArmExidxSection<E>>,
     pub ppc64_save_restore: Option<ChunkHeader<E>>,
@@ -258,8 +269,15 @@ pub struct Context<E: Target> {
     pub undef_errors: Mutex<HashMap<SymbolId, Vec<String>>>,
 
     pub version_patterns: Vec<VersionPattern>,
+    pub provides: Vec<Provide>,
     pub dynamic_list_patterns: Vec<DynamicPattern>,
     pub default_version: u16,
+
+    // `foo` and `foo@VERSION` that an object file defines as one, with
+    // `.symver foo, foo@VERSION` (see parse_symbol_version()). Once
+    // compute_import_export() has run, only those where `foo` shares
+    // `foo@VERSION`'s dynamic symbol.
+    pub symver_aliases: Vec<(SymbolId, SymbolId)>,
 
     // For thread-local variables
     pub tls_begin: u64,
@@ -309,12 +327,15 @@ impl<E: Target> Context<E> {
             pending_files: Vec::new(),
             lto_jobs: Mutex::new(Vec::new()),
             dso_sonames: HashSet::new(),
+            lto_archive_defs: Mutex::new(Vec::new()),
             lto_file_priority: 100,
             internal_obj: None,
+            e_flags: 0,
             output_sections: Vec::new(),
             merged_sections: Vec::new(),
             reloc_sections: Vec::new(),
             comdat_group_sections: Vec::new(),
+            compacted_sections: Vec::new(),
             compressed_sections: Vec::new(),
             placeholders: Vec::new(),
             chunks: Vec::new(),
@@ -336,6 +357,7 @@ impl<E: Target> Context<E> {
             verdef: None,
             buildid: None,
             note_property: None,
+            gnu_attributes: None,
             riscv_attributes: None,
             arm_exidx: None,
             ppc64_save_restore: None,
@@ -349,8 +371,10 @@ impl<E: Target> Context<E> {
             has_textrel: AtomicBool::new(false),
             undef_errors: Mutex::new(HashMap::new()),
             version_patterns: Vec::new(),
+            provides: Vec::new(),
             dynamic_list_patterns: Vec::new(),
             default_version: crate::elf::VER_NDX_UNSPECIFIED as u16,
+            symver_aliases: Vec::new(),
             tls_begin: 0,
             tp_addr: 0,
             dtp_addr: 0,

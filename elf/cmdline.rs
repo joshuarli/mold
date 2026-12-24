@@ -99,6 +99,7 @@ Options:
                               Use colors in diagnostics
   --color-diagnostics         Alias for --color-diagnostics=auto
     --no-color-diagnostics    Alias for --color-diagnostics=never
+  --compact-debug             Reduce the size of DWARF 4 and 5 debug information
   --compress-debug-sections=[none,zlib,zlib:0,...,zlib:9,zstd,zstd:1,...,zstd:22]
                               Compress .debug_* sections
   --dc                        Ignored
@@ -117,10 +118,14 @@ Options:
   --dynamic-list-data         Add data symbols to dynamic symbols
   --eh-frame-hdr              Create .eh_frame_hdr section
     --no-eh-frame-hdr
+  --error-rwx-segments        Report an RWX segment as an error instead of a warning
+    --no-error-rwx-segments
   --exclude-libs LIB,LIB,..   Mark all symbols in given libraries as hidden
   --export-dynamic-symbol     Put symbols matching glob in the dynamic symbol table
   --export-dynamic-symbol-list=FILE
                               Read a list of dynamic symbols
+  --fat-lto-objects           Use bitcode in LLVM FAT LTO objects
+    --no-fat-lto-objects      Use machine code in LLVM FAT LTO objects
   --fatal-warnings            Treat warnings as errors
     --no-fatal-warnings       Do not treat warnings as errors (default)
   --fini SYMBOL               Call SYMBOL at unload-time
@@ -196,6 +201,8 @@ Options:
   --warn-common               Warn about common symbols
     --no-warn-common
   --warn-once                 Ignored
+  --warn-rwx-segments         Warn about a segment that is writable and executable (default except on SPARC)
+    --no-warn-rwx-segments
   --warn-shared-textrel       Warn if the output .so needs text relocations
   --warn-textrel              Warn if the output file needs text relocations
   --warn-unresolved-symbols   Report unresolved symbols as warnings
@@ -214,7 +221,7 @@ Options:
   -z global                   Set DF_1_GLOBAL flag
   -z initfirst                Mark DSO to be initialized first at runtime
   -z interpose                Mark object to interpose all DSOs but the executable
-  -z keep-text-section-prefix Keep .text.{hot,unknown,unlikely,startup,exit} as separate sections in the final binary
+  -z keep-text-section-prefix Keep .text.{hot,unknown,unlikely} as separate sections in the final binary
     -z nokeep-text-section-prefix
   -z lazy                     Enable lazy function resolution (default)
   -z max-page-size=VALUE      Use VALUE as the memory page size
@@ -484,6 +491,7 @@ pub struct Args {
     pub eh_frame_hdr: bool,
     pub emit_relocs: bool,
     pub enable_new_dtags: bool,
+    pub error_rwx_segments: bool,
     pub execute_only: bool,
     pub export_dynamic: bool,
     pub fork: bool,
@@ -521,6 +529,7 @@ pub struct Args {
     pub undefined_version: bool,
     pub use_android_relr_tags: bool,
     pub warn_common: bool,
+    pub warn_rwx_segments: bool,
     pub warn_textrel: bool,
     pub z_copyreloc: bool,
     pub z_delete: bool,
@@ -547,7 +556,9 @@ pub struct Args {
     pub z_start_stop_visibility_protected: bool,
     pub z_text: bool,
     pub zero_to_bss: bool,
+    pub compact_debug: bool,
     pub compress_debug_sections: DebugCompression,
+    pub fat_lto_objects: Option<bool>,
     pub filler: Option<u8>,
     pub spare_dynamic_tags: i64,
     pub spare_program_headers: i64,
@@ -629,6 +640,7 @@ impl Default for Args {
             eh_frame_hdr: true,
             emit_relocs: false,
             enable_new_dtags: true,
+            error_rwx_segments: false,
             execute_only: false,
             export_dynamic: false,
             fork: true,
@@ -666,6 +678,7 @@ impl Default for Args {
             undefined_version: false,
             use_android_relr_tags: false,
             warn_common: false,
+            warn_rwx_segments: true,
             warn_textrel: false,
             z_copyreloc: true,
             z_delete: true,
@@ -692,7 +705,9 @@ impl Default for Args {
             z_start_stop_visibility_protected: false,
             z_text: false,
             zero_to_bss: false,
+            compact_debug: false,
             compress_debug_sections: DebugCompression::None,
+            fat_lto_objects: None,
             filler: None,
             spare_dynamic_tags: 5,
             spare_program_headers: 0,
@@ -924,20 +939,21 @@ fn parse_section_order(arg: &[u8]) -> Vec<SectionOrder> {
 }
 
 fn parse_defsym_value(s: &[u8]) -> DefsymValue {
-    if let Some(hex) = s.strip_prefix(b"0x").or_else(|| s.strip_prefix(b"0X")) {
-        let Some(v) =
-            std::str::from_utf8(hex).ok().and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        else {
-            fatal!("-defsym: not a number: {}", display(s));
-        };
-        return DefsymValue::Addr(v);
-    }
-    if !s.is_empty() && s.iter().all(u8::is_ascii_digit) {
-        let s = std::str::from_utf8(s).unwrap();
-        let value = s.parse().unwrap_or_else(|_| fatal!("-defsym: not a number: {s}"));
-        return DefsymValue::Addr(value);
-    }
-    DefsymValue::Symbol(s.to_vec())
+    let (negative, digits) = if let Some(rest) = s.strip_prefix(b"-") {
+        (true, rest)
+    } else {
+        (false, s.strip_prefix(b"+").unwrap_or(s))
+    };
+    let value = if let Some(hex) = digits.strip_prefix(b"0x").or_else(|| digits.strip_prefix(b"0X"))
+    {
+        std::str::from_utf8(hex).ok().and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    } else if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+        std::str::from_utf8(digits).unwrap().parse::<u64>().ok()
+    } else {
+        return DefsymValue::Symbol(s.to_vec());
+    };
+    let value = value.unwrap_or_else(|| fatal!("-defsym: not a number: {}", display(s)));
+    DefsymValue::Addr(if negative { value.wrapping_neg() } else { value })
 }
 
 // Versions 6.11 and 6.12 of the Linux kernel do not return ETXTBSY for
@@ -1180,6 +1196,11 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
     // - Static PIE binaries crash on startup in some RISC-V environments if
     // we write addends to relocated places.
     a.apply_dynamic_relocs = !matches!(target.family, Family::Sparc64 | Family::RiscV);
+
+    // SPARC's .plt is writable and executable because the dynamic loader
+    // writes code to it, so a segment that is both is normal there. As
+    // GNU ld does, we don't warn about one unless we are told to.
+    a.warn_rwx_segments = target.family != Family::Sparc64;
 
     let mut cursor = ArgCursor { args: raw_cmdline, index: 1 };
     let mut arg = "";
@@ -1483,6 +1504,13 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             mold_common::error::set_color(false);
         } else if let Some(value) = cursor.read_switch("warn-common", "no-warn-common") {
             a.warn_common = value;
+        } else if let Some(value) = cursor.read_switch("warn-rwx-segments", "no-warn-rwx-segments")
+        {
+            a.warn_rwx_segments = value;
+        } else if let Some(value) =
+            cursor.read_switch("error-rwx-segments", "no-error-rwx-segments")
+        {
+            a.error_rwx_segments = value;
         } else if cursor.read_flag("warn-once") {
             // Ignored for GNU ld compatibility, as in C++ mold.
         } else if cursor.read_flag("warn-shared-textrel") {
@@ -1495,6 +1523,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.execute_only = true;
         } else if cursor.read_flag("zero-to-bss") {
             a.zero_to_bss = true;
+        } else if cursor.read_flag("compact-debug") {
+            a.compact_debug = true;
         } else if read_arg!("compress-debug-sections") {
             a.compress_debug_sections = match arg {
                 "zlib" | "zlib-gabi" => DebugCompression::Zlib(1),
@@ -1754,6 +1784,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.plugin_opt.push(raw_arg.as_encoded_bytes().to_vec());
         } else if let Some(option) = cursor.read_lto_option() {
             a.plugin_opt.push(option);
+        } else if let Some(value) = cursor.read_switch("--fat-lto-objects", "no-fat-lto-objects") {
+            a.fat_lto_objects = Some(value);
         } else if read_arg!("thread-count") {
             a.thread_count = Some(parse_number("thread-count", arg).max(1) as usize);
         } else if cursor.read_flag("threads") {
@@ -1848,10 +1880,10 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             || cursor.read_flag("nodefaultlibs")
             || cursor.read_flag("warn-constructors")
             || cursor.read_flag("warn-execstack")
+            || cursor.read_flag("warn-execstack-objects")
             || cursor.read_flag("no-warn-execstack")
+            || cursor.read_flag("error-execstack")
             || cursor.read_flag("no-error-execstack")
-            || cursor.read_flag("no-warn-rwx-segments")
-            || cursor.read_flag("no-error-rwx-segments")
             || cursor.read_flag("long-plt")
             || cursor.read_flag("secure-plt")
             || read_arg!("rpath-link", true)

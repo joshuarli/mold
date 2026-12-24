@@ -12,8 +12,10 @@ path = "lib.rs"
 
 [dependencies]
 bstr = "1"
-cpp_demangle = "0.5.1"
+cpp_demangle = "0.6.0"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+getrandom = "0.4.3"
+hashbrown = "0.17.1"
 libc.workspace = true
 libz-rs-sys = "0.6.8"
 memchr = "2.8.3"

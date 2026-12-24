@@ -1,6 +1,6 @@
-.\" generated with Ronn-NG/v0.9.1
-.\" http://github.com/apjanke/ronn-ng/tree/0.9.1
-.TH "MOLD" "1" "October 2026" ""
+.\" generated with Ronn-NG/v0.10.1
+.\" http://github.com/apjanke/ronn-ng/tree/0.10.1
+.TH "MOLD" "1" "December 2026" ""
 .SH "NAME"
 \fBmold\fR \- a modern linker
 .SH "SYNOPSIS"
@@ -291,6 +291,11 @@ Synonym for \fB\-\-build\-id=sha1\fR\.
 \fB\-\-no\-build\-id\fR
 Synonym for \fB\-\-build\-id=none\fR\.
 .TP
+\fB\-\-compact\-debug\fR
+Reduce the size of DWARF 4 and 5 debug information at the cost of extra link time\. mold uses shorter encodings and removes debug records for discarded code\. It shares identical macro definitions and coalesces adjacent ranges in DWARF 4 range lists\. For DWARF 5, mold also shares a string offset table across compilation units and folds duplicate addresses and identical location and range lists\. With \fB\-\-separate\-debug\-file\fR, mold performs compaction when writing the separate file\. The result is standard DWARF and can be compressed with \fB\-\-compress\-debug\-sections\fR\. This option treats address zero as a marker for discarded code\. Use it only if your program has no code at address zero\.
+.IP
+Compaction supports DWARF32 and DWARF64 compilation units smaller than 4 GiB\. Each unit retains its DWARF version and offset width\. mold can leave some or all of the debug information unchanged if it encounters unsupported input or if compaction would increase its size\. If mold skips an object file, references from that file to debug information moved in other object files can become invalid\.
+.TP
 \fB\-\-compress\-debug\-sections\fR=[ \fBzlib\fR | \fBzlib\-gabi\fR | \fBzlib:\fR\fIN\fR | \fBzstd\fR | \fBzstd:\fR\fIN\fR | \fBnone\fR ]
 Compress DWARF debug info (\fB\.debug_*\fR sections) using the zlib or zstd compression algorithm\. \fBzlib\-gabi\fR is an alias for \fBzlib\fR\. \fBzlib:\fR\fIN\fR selects the zlib compression level, where \fIN\fR is between 0 and 9 (0 means no compression), and \fBzstd:\fR\fIN\fR selects the zstd compression level, where \fIN\fR is between 1 and 22\. Higher levels achieve better compression ratios but are slower\. \fBzlib\fR is equivalent to \fBzlib:1\fR and \fBzstd\fR is equivalent to \fBzstd:3\fR\.
 .TP
@@ -325,6 +330,9 @@ The \fB\-\-emit\-relocs\fR option instructs the linker to leave relocation secti
 \fB\-\-enable\-new\-dtags\fR, \fB\-\-disable\-new\-dtags\fR
 By default, \fBmold\fR emits \fBDT_RUNPATH\fR for \fB\-\-rpath\fR\. If you pass \fB\-\-disable\-new\-dtags\fR, \fBmold\fR emits \fBDT_RPATH\fR for \fB\-\-rpath\fR instead\.
 .TP
+\fB\-\-error\-rwx\-segments\fR, \fB\-\-no\-error\-rwx\-segments\fR
+Report a segment that is readable, writable and executable as an error instead of a warning\. See \fB\-\-warn\-rwx\-segments\fR\.
+.TP
 \fB\-\-execute\-only\fR
 Traditionally, setting the executable bit to 1 for a memory page implies that the page also becomes readable, which allows machine code to be read as data at runtime\. That is actually what an attacker often does after gaining limited control of a process to find pieces of machine code they can use to gain full control of the process\. As a mitigation, recent processors including some ARM64 ones allow "execute\-only" pages\. If a page is execute\-only, you can call a function there as long as you know its address but can't read it as data\.
 .IP
@@ -338,6 +346,9 @@ Put symbols matching \fIsymbol\fR in the dynamic symbol table\. \fIsymbol\fR may
 .TP
 \fB\-\-export\-dynamic\-symbol\-list\fR=\fIfile\fR
 Read a list of dynamic symbols from \fIfile\fR\.
+.TP
+\fB\-\-fat\-lto\-objects\fR, \fB\-\-no\-fat\-lto\-objects\fR
+An object file that Clang creates with \fB\-ffat\-lto\-objects\fR contains both LLVM bitcode and machine code\. \fB\-\-fat\-lto\-objects\fR tells \fBmold\fR to use the bitcode for link\-time optimization, and \fB\-\-no\-fat\-lto\-objects\fR to use the machine code\. By default, \fBmold\fR uses the bitcode if LLVM's LTO plugin is given by \fB\-\-plugin\fR, as GNU ld does\. These options have no effect on FAT LTO objects created by GCC\.
 .TP
 \fB\-\-fatal\-warnings\fR, \fB\-\-no\-fatal\-warnings\fR
 Treat warnings as errors\.
@@ -466,6 +477,9 @@ Suppress warnings and cancel \fB\-\-fatal\-warnings\fR\.
 \fB\-\-warn\-common\fR, \fB\-\-no\-warn\-common\fR
 Warn about common symbols\.
 .TP
+\fB\-\-warn\-rwx\-segments\fR, \fB\-\-no\-warn\-rwx\-segments\fR
+Warn if the output file has a loadable segment that is readable, writable and executable, which is a security risk\. Such a segment is created for a section that is both writable and executable, or by \fB\-\-omagic\fR\. The warning is on by default except on SPARC, where \fB\.plt\fR is such a section\.
+.TP
 \fB\-\-warn\-unresolved\-symbols\fR, \fB\-\-error\-unresolved\-symbols\fR
 Normally, the linker reports an error for unresolved symbols\. The \fB\-\-warn\-unresolved\-symbols\fR option turns it into a warning\. The \fB\-\-error\-unresolved\-symbols\fR option restores the default behavior\.
 .TP
@@ -518,7 +532,7 @@ Generate an Intel Indirect Branch Tracking (IBT)\-enabled PLT\. This is the defa
 By default, the pages for the stack area (i\.e\. the pages where local variables reside) are not executable for security reasons\. \fB\-z execstack\fR makes them executable\. \fB\-z noexecstack\fR restores the default behavior\.
 .TP
 \fB\-z keep\-text\-section\-prefix\fR, \fB\-z nokeep\-text\-section\-prefix\fR
-Keep \fB\.text\.hot\fR, \fB\.text\.unknown\fR, \fB\.text\.unlikely\fR, \fB\.text\.startup\fR, and \fB\.text\.exit\fR as separate sections in the final binary instead of merging them into \fB\.text\fR\.
+Keep \fB\.text\.hot\fR, \fB\.text\.unknown\fR, and \fB\.text\.unlikely\fR as separate sections in the final binary instead of merging them into \fB\.text\fR\. \fB\.text\.startup\fR and \fB\.text\.exit\fR are always kept as separate sections\.
 .TP
 \fB\-z rodynamic\fR
 Make the \fB\.dynamic\fR section read\-only\.

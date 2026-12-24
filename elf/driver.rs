@@ -122,7 +122,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     if let Some(names) = &ctx.args.retain_symbols_file {
         for name in names {
             let id = ctx.symbols.get_or_intern(name);
-            ctx.symbols[id].set_write_to_symtab();
+            ctx.symbols[id].set_retained(true);
         }
     }
     for name in &ctx.args.trace_symbol {
@@ -179,7 +179,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     passes::apply_exclude_libs(&mut ctx);
 
     // Create a dummy file containing linker-synthesized symbols.
-    if !ctx.args.relocatable {
+    if !ctx.args.relocatable || !ctx.args.defsyms.is_empty() {
         let t = ctx.timer("create_internal_file");
         passes::create_internal_file(&mut ctx);
         drop(t);
@@ -201,6 +201,13 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     let t = ctx.timer("remove_unreachable_files");
     passes::remove_unreachable_files(&mut ctx);
     drop(t);
+
+    // Computing e_flags also checks ABI compatibility, even when
+    // --oformat=binary suppresses the ELF header.
+    ctx.e_flags = E::eflags(&ctx);
+    if E::FAMILY == Family::Arm32 {
+        passes::check_arm_vfp_args(&ctx);
+    }
 
     // Building .gdb_index is split into three stages because the required data
     // becomes available at different points in the link. Compilation units and
@@ -237,11 +244,11 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Create .bss sections for common symbols.
     passes::convert_common_symbols(&mut ctx);
 
+    // Define symbols PROVIDE'd by linker scripts.
+    passes::add_provided_symbols(&mut ctx);
+
     // Apply version scripts.
     passes::apply_version_script(&mut ctx);
-
-    // Parse symbol version suffixes (e.g. "foo@ver1").
-    passes::parse_symbol_version(&mut ctx);
 
     // Set is_imported and is_exported bits for each symbol.
     passes::compute_import_export(&mut ctx);
@@ -288,6 +295,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Now that no pass needs the DSOs other DSOs refer to, drop the
     // --as-needed DSOs that the output does not need.
     passes::remove_unneeded_dsos(&mut ctx);
+
+    // Only the DSOs we keep contribute to .gnu.attributes.
+    chunks::gnu_attributes::create(&mut ctx);
 
     // Warn if symbols with different types are defined under the same name.
     passes::check_symbol_types(&ctx);
@@ -418,6 +428,14 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // DWARF64. This is to mitigate the possibility of a relocation overflow.
     passes::sort_debug_info_sections(&mut ctx);
 
+    // Group the inputs we cannot compact at the start of each debug
+    // section. compact::run needs final symbol addresses and runs later.
+    let debug = if ctx.args.compact_debug && ctx.gnu_debuglink.is_none() {
+        crate::compact::prepare(&mut ctx)
+    } else {
+        None
+    };
+
     // Type vectors identify compilation units by their order in the output
     // .debug_info section. That order is now fixed, so build the table while the
     // remaining layout passes continue. This stage stops scaling after about 12
@@ -506,6 +524,14 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Beyond this point, you can assume that symbol addresses, including
     // their GOT or PLT addresses, have correct final values.
 
+    // Re-encode the relocated DWARF before any optional compression.
+    // Only non-allocated sections change size, so we can update file
+    // offsets without invalidating the symbol addresses we just used.
+    let compacted = debug.and_then(|mut s| crate::compact::run(&mut ctx, &mut s));
+    if compacted.is_some() {
+        filesize = passes::set_osec_offsets(&mut ctx);
+    }
+
     // If --compress-debug-sections is given, compress .debug_* sections
     // using zlib or zstd.
     if ctx.args.compress_debug_sections != crate::cmdline::DebugCompression::None {
@@ -527,6 +553,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     }
 
     // At this point, both memory and file layouts are fixed.
+    passes::check_section_overlaps(&ctx);
+    passes::check_rwx_segments(&ctx);
+    error::checkpoint();
 
     let t = ctx.timer("update_reldyn");
     chunks::reldyn::update_shdr(&mut ctx);
@@ -551,12 +580,19 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         }
 
         // The dynamic linker works better with a sorted .rela.dyn section,
-        // so we sort it.
+        // so we sort it. Sorting counts the relative relocations, whose
+        // number .dynamic contains, so we write .dynamic again.
         let reldyn = ctx.reldyn.hdr.shdr;
         if ctx.chunks.contains(&ChunkId::RelDyn) && reldyn.sh_size.get() != 0 {
             let start = reldyn.sh_offset.get() as usize;
             let end = (reldyn.sh_offset.get() + reldyn.sh_size.get()) as usize;
-            chunks::reldyn::sort(&ctx, &mut buf[start..end]);
+            ctx.reldyn.num_relative = chunks::reldyn::sort(&ctx, &mut buf[start..end]);
+
+            if let Some(dynamic) = &ctx.dynamic {
+                let start = dynamic.shdr.sh_offset.get() as usize;
+                let end = start + dynamic.shdr.sh_size.get() as usize;
+                chunks::dynamic::copy_buf(&ctx, &mut buf[start..end]);
+            }
         }
 
         // The final stage reads address ranges, which requires relocated debug
@@ -565,16 +601,13 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
             if let Some(job) = gdb_table_job.take() {
                 ctx.gdb_index_data = Some(job.join());
             }
-            crate::gdb_index::write(&mut ctx, &mut output);
+            crate::gdb_index::write(&mut ctx, &mut output, compacted.as_deref());
         }
 
         // The .note.gnu.build-id section contains a cryptographic hash of the
         // entire output file. Now that we have written everything except the
         // build ID, we can compute it.
-        if ctx.buildid.is_some() {
-            let is_mmapped = output.is_mmapped();
-            passes::write_build_id(&mut ctx, output.buf(), is_mmapped);
-        }
+        passes::write_build_id(&mut ctx, &mut output);
         if ctx.gnu_debuglink.is_some() {
             passes::write_gnu_debuglink(&mut ctx, output.buf());
         }
