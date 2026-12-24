@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Builds mold on macOS and packages it as dist/mold-$version-arm64-macos.tar.gz
+# Builds mold on macOS and packages it as dist/mold-$version-arm64-macos.tar.xz
 # (x86_64 on an Intel Mac).
 
 set -e -x
@@ -13,12 +13,12 @@ name=mold-$version-$(uname -m)-macos
 
 DESTDIR="$PWD/target" PREFIX="/$name" ./install-mold.sh
 mkdir -p dist
-tar -czf "dist/$name.tar.gz" -C target "$name"
+tar -cJf "dist/$name.tar.xz" -C target "$name"
 
 # Unpack the tarball and link a program with it. clang finds the Mach-O
 # linker by the ld64.mold symlink.
 tmp=$(mktemp -d)
-tar -xzf "dist/$name.tar.gz" -C "$tmp"
+tar -xJf "dist/$name.tar.xz" -C "$tmp"
 echo 'int main(void) { return 0; }' |
   PATH="$tmp/$name/bin:$PATH" clang -fuse-ld=mold -x c - -o "$tmp/hello"
 "$tmp/hello"
