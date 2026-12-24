@@ -15,6 +15,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
 name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -79,9 +85,9 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "cpp_demangle"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0667304c32ea56cb4cd6d2d7c0cfe9a2f8041229db8c033af7f8d69492429def"
+checksum = "9b0fa7b695ebf7023a5af95490233db9d2987c212ce56ec1cf831763f9deaf80"
 dependencies = [
  "cfg-if",
 ]
@@ -261,8 +267,9 @@ dependencies = [
 
 [[package]]
 name = "mold"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
+ "mold-coff-x86_64",
  "mold-elf",
  "mold-elf-arm32",
  "mold-elf-arm32be",
@@ -292,12 +299,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "mold-coff"
+version = "3.1.0"
+dependencies = [
+ "blake3",
+ "bstr",
+ "crc32fast",
+ "hashbrown",
+ "libc",
+ "memchr",
+ "mold-common",
+ "msvc-demangler",
+ "portable-atomic",
+ "rayon",
+]
+
+[[package]]
+name = "mold-coff-x86_64"
+version = "3.1.0"
+dependencies = [
+ "mold-coff",
+]
+
+[[package]]
 name = "mold-common"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "bstr",
  "cpp_demangle",
  "flate2",
+ "getrandom",
+ "hashbrown",
  "libc",
  "libz-rs-sys",
  "memchr",
@@ -312,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "mold-elf"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake3",
  "bstr",
@@ -331,152 +363,151 @@ dependencies = [
 
 [[package]]
 name = "mold-elf-arm32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm32be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm64be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-i386"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-loongarch32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-loongarch64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-m68k"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc64v1"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc64v2"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv32"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv32be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv64be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-s390x"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sh4"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sh4be"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sparc64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-x86_64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-macho"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "hashbrown",
  "libc",
  "memchr",
- "memmap2",
  "mold-common",
  "portable-atomic",
  "rayon",
@@ -489,42 +520,54 @@ dependencies = [
 
 [[package]]
 name = "mold-macho-arm64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-macho",
 ]
 
 [[package]]
 name = "mold-macho-x86_64"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "mold-macho",
 ]
 
 [[package]]
 name = "mold-mimalloc"
-version = "0.1.52"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b7efd1b6c74e7a09c1d296af4875b79118a5ea32d70736601a8323ddcbcb4c2"
+checksum = "845ae0ffbbb0cb92c43a7012ed9302281efa6785f6d6f051c4f7b55c9dad5fe2"
 dependencies = [
  "mold-mimalloc-sys",
+ "rustversion",
 ]
 
 [[package]]
 name = "mold-mimalloc-sys"
-version = "0.1.49"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66a79c372cdbf45bf4548fd4aa40a0b2805ef2ee8e25e5185e11bf2b5c5de366"
+checksum = "32605ea2597af92030b16b4fff288fb341f0a7ce3fc75c2a66c667a062683911"
 dependencies = [
  "cc",
+ "rustversion",
 ]
 
 [[package]]
 name = "mold-tests"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "libc",
  "serde_json",
+]
+
+[[package]]
+name = "msvc-demangler"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbeff6bd154a309b2ada5639b2661ca6ae4599b34e8487dc276d2cd637da2d76"
+dependencies = [
+ "bitflags",
+ "itoa",
 ]
 
 [[package]]
@@ -594,6 +637,12 @@ name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "serde"

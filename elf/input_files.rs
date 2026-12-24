@@ -10,7 +10,7 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut, Range};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use mold_common::bits::{align_to, bits};
@@ -21,6 +21,7 @@ use mold_common::mem::leak_bytes;
 use mold_common::parallel::SyncUnsafeCell;
 use mold_common::path::path_clean;
 use mold_common::perf::Counter;
+use mold_common::symbol_map::Bins;
 use mold_common::{error, fatal, out, warn};
 use rayon::prelude::*;
 
@@ -34,8 +35,8 @@ use crate::input_sections::{
     SectionList,
 };
 use crate::symbol::{
-    Bins, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol, SymbolId, SymbolSlot,
-    SymbolTable, hash_key,
+    NEEDS_CANONICAL, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol, SymbolEditor,
+    SymbolId, SymbolSlot, SymbolTable,
 };
 use bstr::BStr;
 
@@ -404,7 +405,6 @@ pub struct InputFile<E: Target> {
     pub strtab_offset: u64,
     pub strtab_size: u64,
 
-    // For --emit-relocs
     // Output symbol table index (relative to the file's block) of each
     // symbol, or -1 if not written.
     pub output_sym_indices: Vec<i32>,
@@ -601,10 +601,8 @@ impl<E: Target> InputFile<E> {
 pub struct ComdatGroupRef {
     pub sect_idx: u32,
 
-    // The high bit records ownership; symbol IDs occupy the remaining bits.
-    // An exceptional signature is interned after the group is created and
-    // stored by the symbol map's shard, so the word is atomic.
-    signature_and_owner: AtomicU32,
+    // Signatures are assigned before the high bit records ownership.
+    signature_and_owner: SymbolId,
 }
 
 impl ComdatGroupRef {
@@ -612,22 +610,22 @@ impl ComdatGroupRef {
 
     fn new(sect_idx: u32, signature: SymbolId) -> Self {
         assert!(signature.0 < Self::IS_OWNER);
-        Self { sect_idx, signature_and_owner: AtomicU32::new(signature.0) }
+        Self { sect_idx, signature_and_owner: signature }
     }
 
     #[inline]
     pub fn signature(&self) -> SymbolId {
-        SymbolId(self.signature_and_owner.load(Ordering::Relaxed) & !Self::IS_OWNER)
+        SymbolId(self.signature_and_owner.0 & !Self::IS_OWNER)
     }
 
     #[inline]
     pub fn is_owner(&self) -> bool {
-        self.signature_and_owner.load(Ordering::Relaxed) & Self::IS_OWNER != 0
+        self.signature_and_owner.0 & Self::IS_OWNER != 0
     }
 
     #[inline]
     pub fn set_owner(&mut self, is_owner: bool) {
-        let word = self.signature_and_owner.get_mut();
+        let word = &mut self.signature_and_owner.0;
         if is_owner {
             *word |= Self::IS_OWNER;
         } else {
@@ -635,28 +633,16 @@ impl ComdatGroupRef {
         }
     }
 
-    /// Stores an exceptional signature while COMDAT metadata is gathered.
-    /// Ownership has not been selected at that point.
+    /// Check that a newly interned signature fits before using the high bit
+    /// for ownership. Ordinary signatures are checked by new().
     #[inline]
-    pub(crate) fn set_signature(&self, signature: SymbolId) {
-        assert!(signature.0 < Self::IS_OWNER);
-        self.signature_and_owner.store(signature.0, Ordering::Relaxed);
+    pub(crate) fn new_signature(&self) -> SymbolId {
+        assert!(!self.is_owner(), "too many symbols for COMDAT signature");
+        self.signature_and_owner
     }
 }
 
 const _: () = assert!(size_of::<ComdatGroupRef>() == 8);
-
-/// An exceptional COMDAT signature that must be interned by name. Most groups
-/// use their file's existing global symbol and need only `ComdatGroupRef`.
-#[derive(Debug)]
-pub struct PendingComdatSignature {
-    pub key: &'static [u8],
-    pub group_idx: u32,
-    pub name_len: u32,
-}
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<PendingComdatSignature>() == 24);
 
 /// RISC-V attributes read from `.riscv.attributes`.
 #[derive(Debug, Default)]
@@ -745,7 +731,6 @@ pub struct ObjectFile<E: Target> {
     pub fdes: Vec<FdeRecord>,
     pub has_symver: Vec<bool>,
     pub comdat_groups: Vec<ComdatGroupRef>,
-    pub(crate) pending_comdat_signatures: Vec<PendingComdatSignature>,
     pub comdat_discarded: Vec<bool>,
 
     /// The section indices of SHT_GROUP sections whose flag word is 0.
@@ -791,11 +776,14 @@ pub struct ObjectFile<E: Target> {
     /// COMDAT group signatures of the symbols of an IR object, by symbol
     /// index. IR objects have no sections, so their COMDAT groups are
     /// tracked per symbol.
-    pub lto_comdat_keys: Vec<Option<&'static [u8]>>,
+    lto_comdat_keys: Vec<Option<&'static [u8]>>,
     pub lto_comdat_signatures: Vec<Option<SymbolId>>,
     pub lto_comdat_discarded: Vec<bool>,
 
-    // Target-specific member
+    // Target-specific members
+    /// Section index of .gnu.attributes.
+    pub gnu_attributes: Option<u32>,
+    pub arm_vfp_args: Option<u8>,
     pub riscv_attributes: RiscvAttributes,
     /// `.got2` for PPC32.
     pub got2: Option<u32>,
@@ -869,6 +857,58 @@ pub fn display_file<'a>(filename: &'a str, archive_name: &'a Path) -> impl fmt::
 
 fn is_debug_section<E: Target>(shdr: &ElfShdr<E>, name: &[u8]) -> bool {
     shdr.sh_flags.get() & SHF_ALLOC as u64 == 0 && name.starts_with(b".debug_")
+}
+
+/// Read file attributes for a given vendor from .ARM.attributes or .gnu.attributes.
+pub fn parse_attributes<E: Target>(
+    data: &'static [u8],
+    vendor: &[u8],
+    mut add: impl FnMut(u64, u64, &'static [u8]),
+) -> Option<()> {
+    fn uleb(p: &mut &[u8]) -> Option<u64> {
+        p.iter().any(|b| b & 0x80 == 0).then(|| read_uleb(p))
+    }
+
+    let mut data = data.strip_prefix(b"A")?;
+    while !data.is_empty() {
+        // Older versions of mold concatenated entire .gnu.attributes
+        // sections, repeating the format byte before each vendor record.
+        if data.starts_with(b"A") && data.get(5..9) == Some(b"gnu\0") {
+            data = &data[1..];
+        }
+
+        let size = E::read_u32(data.get(..4)?) as usize;
+        let record = data.get(4..size)?;
+        data = &data[size..];
+        let Some(mut sub) = record.strip_prefix(vendor) else { continue };
+        while !sub.is_empty() {
+            let kind = sub[0];
+            let size = E::read_u32(sub.get(1..5)?) as usize;
+            let mut p = sub.get(5..size)?;
+            sub = &sub[size..];
+            if kind != ELF_TAG_FILE as u8 {
+                continue;
+            }
+            while !p.is_empty() {
+                let tag = uleb(&mut p)?;
+
+                // Even tags have an integer and odd tags a string, except
+                // for ARM tags below 32. Tag_compatibility (32) has both.
+                let string = if vendor == b"aeabi\0" && tag < 32 {
+                    matches!(tag, 4 | 5)
+                } else {
+                    tag % 2 == 1
+                };
+                let val = if string { 0 } else { uleb(&mut p)? };
+                let mut s: &[u8] = &[];
+                if string || tag == 32 {
+                    (s, p) = p.split_at(p.iter().position(|&b| b == 0)? + 1);
+                }
+                add(tag, val, s);
+            }
+        }
+    }
+    Some(())
 }
 
 /// The type and the value of each property in the contents of a
@@ -1112,7 +1152,6 @@ impl<E: Target> ObjectFile<E> {
             fdes: Vec::new(),
             has_symver: Vec::new(),
             comdat_groups: Vec::new(),
-            pending_comdat_signatures: Vec::new(),
             comdat_discarded: Vec::new(),
             non_comdat_groups: Vec::new(),
             debug_macro_groups: Vec::new(),
@@ -1137,6 +1176,8 @@ impl<E: Target> ObjectFile<E> {
             lto_comdat_keys: Vec::new(),
             lto_comdat_signatures: Vec::new(),
             lto_comdat_discarded: Vec::new(),
+            gnu_attributes: None,
+            arm_vfp_args: None,
             riscv_attributes: RiscvAttributes::default(),
             got2: None,
             symtab_shndx: &[],
@@ -1419,7 +1460,7 @@ impl<E: Target> ObjectFile<E> {
         }
 
         // Register global symbols
-        for i in self.base.first_global..n {
+        for (i, slot) in self.base.symbols.iter_mut().enumerate().skip(self.base.first_global) {
             let esym = &self.base.elf_syms[i];
             if esym.is_common() {
                 self.num_common_symbols += 1;
@@ -1435,13 +1476,10 @@ impl<E: Target> ObjectFile<E> {
             let name = &key[..pos];
 
             // Parse the symbol version after '@'
-            let mut ver_len = 0;
             if pos != len {
                 let ver = &key[pos..];
                 if ver.starts_with(b"@@") {
                     key = name;
-                } else {
-                    ver_len = ver.len();
                 }
                 if ver != b"@" {
                     self.has_symver[i - self.base.first_global] = true;
@@ -1450,7 +1488,7 @@ impl<E: Target> ObjectFile<E> {
 
             // Handle --wrap option
             if esym.is_undef() && !args.wrap.is_empty() {
-                if let Some(real) = name.strip_prefix(b"__real_")
+                if let Some(real) = key.strip_prefix(b"__real_")
                     && args.wrap.contains(real)
                 {
                     key = &key[7..];
@@ -1458,22 +1496,16 @@ impl<E: Target> ObjectFile<E> {
                     key = leak_bytes([b"__wrap_", key].concat());
                 }
             }
-            // Only record the symbol reference here; gather_symbols() creates
-            // the Symbols and fills in the `symbols` slots once all files
-            // have been read.
-            bins.record_hashed(
-                key,
-                hash_key(key),
-                key.len() - ver_len,
-                SymbolSlot::new(&mut self.base.symbols[i]),
-            );
+            bins.record(key, SymbolSlot::new(slot));
         }
     }
 
     // Read section groups and detect GCC offload objects. COMDAT groups and
     // offload objects affect which input sections can be discarded before LTO.
-    pub fn read_section_metadata(&mut self) {
+    // Return the names of exceptional signatures in group order.
+    fn read_section_metadata(&mut self) -> Vec<&'static [u8]> {
         debug_assert!(!self.sections_parsed);
+        let mut names = Vec::new();
 
         for (i, shdr) in self.base.shdrs.iter().enumerate() {
             let (sh_type, sh_flags) = (shdr.sh_type.get(), shdr.sh_flags.get());
@@ -1535,17 +1567,78 @@ impl<E: Target> ObjectFile<E> {
             let signature = if is_own_global {
                 self.base.symbols[shdr.sh_info.get() as usize]
             } else {
+                names.push(name);
                 SymbolId::DISCARDED_COMDAT
             };
-            let group_idx = self.comdat_groups.len() as u32;
             self.comdat_groups.push(ComdatGroupRef::new(i as u32, signature));
-            if !is_own_global {
-                self.pending_comdat_signatures.push(PendingComdatSignature {
-                    key: name,
-                    group_idx,
-                    name_len: crate::symbol::name_len(name) as u32,
-                });
+        }
+        names
+    }
+
+    // Most groups already have a global symbol and can record their claim
+    // immediately. Only exceptional signatures need to be interned by name.
+    pub(crate) fn register_comdat_signatures<'a>(
+        &'a mut self,
+        symbols: &SymbolTable,
+        bins: &mut Bins<&'a mut SymbolId>,
+        pending: &mut Vec<(ObjId, u32)>,
+    ) {
+        // IR files have a signature per symbol. Intern the keys now but
+        // give regular objects the first chance to claim their groups.
+        if self.is_lto_input() {
+            let keys = std::mem::take(&mut self.lto_comdat_keys);
+            for (key, slot) in keys.into_iter().zip(&mut self.lto_comdat_signatures) {
+                if let Some(key) = key {
+                    bins.record(key, slot.insert(SymbolId::NONE));
+                }
             }
+            return;
+        }
+
+        if !self.base.is_reachable() {
+            return;
+        }
+        let names = if self.base.mf.is_some() && !self.sections_parsed {
+            self.read_section_metadata()
+        } else {
+            Vec::new()
+        };
+
+        let mut names = names.into_iter();
+        let id = self.id();
+        let priority = self.base.priority;
+        let is_lto_output = self.origin == ObjectOrigin::LtoOutput;
+        for (i, group) in self.comdat_groups.iter_mut().enumerate() {
+            let sig = group.signature();
+            if sig == SymbolId::DISCARDED_COMDAT {
+                let key = names.next().unwrap();
+                bins.record(key, &mut group.signature_and_owner);
+                pending.push((id, i as u32));
+            } else {
+                symbols[sig].record_comdat_owner(priority, is_lto_output);
+            }
+        }
+        debug_assert!(names.next().is_none());
+    }
+
+    fn read_arm_attributes(&mut self, data: &'static [u8]) {
+        let mut fp_model = 0;
+        let mut vfp_args = 0;
+        let result = parse_attributes::<E>(data, b"aeabi\0", |tag, val, _| match tag {
+            23 => fp_model = val, // Tag_ABI_FP_number_model
+            28 => vfp_args = val, // Tag_ABI_VFP_args
+            _ => {}
+        });
+        if result.is_none() {
+            error!("{self}: malformed .ARM.attributes section");
+            return;
+        }
+
+        // An omitted Tag_ABI_VFP_args means soft or softfp. Ignore files
+        // that don't use floating point (e.g. most assembly files) or
+        // explicitly accept both calling conventions (3).
+        if fp_model != 0 && vfp_args != 3 {
+            self.arm_vfp_args = Some(vfp_args as u8);
         }
     }
 
@@ -1662,7 +1755,9 @@ impl<E: Target> ObjectFile<E> {
                 self.read_arm64_attributes(contents);
                 continue;
             }
-            if E::IS_ARM && sh_type == SHT_ARM_ATTRIBUTES {
+            if E::FAMILY == Family::Arm32 && sh_type == SHT_ARM_ATTRIBUTES {
+                let contents = self.base.section_contents_from_shdr(shdr);
+                self.read_arm_attributes(contents);
                 continue;
             }
             if E::IS_RISCV && sh_type == SHT_RISCV_ATTRIBUTES {
@@ -1753,6 +1848,13 @@ impl<E: Target> ObjectFile<E> {
 
                     // Ignore sections specified by --discard-section.
                     if !args.discard_section.is_empty() && args.discard_section.contains(name) {
+                        continue;
+                    }
+
+                    if sh_type == SHT_GNU_ATTRIBUTES
+                        && crate::chunks::gnu_attributes::supported::<E>()
+                    {
+                        self.gnu_attributes = Some(i as u32);
                         continue;
                     }
 
@@ -1890,23 +1992,27 @@ impl<E: Target> ObjectFile<E> {
         }
     }
 
-    // Relocations are usually sorted by r_offset in relocation tables,
-    // but for some reason RISC-V and LoongArch do not always follow that
-    // convention. We expect them to be sorted, so sort them if necessary.
+    // We sort relocations by offset to match them to .eh_frame and
+    // .sframe records in a single pass. On RISC-V and LoongArch, we
+    // sort relocations in all allocated sections for linker relaxation.
     fn sort_relocations(&mut self) {
-        if E::IS_RISCV || E::IS_LOONGARCH {
-            let sections: Vec<u32> = self
-                .input_sections()
-                .filter(|isec| {
-                    isec.is_alive()
-                        && isec.is_alloc()
-                        && !isec.rels(self).iter().map(|r| r.r_offset()).is_sorted()
-                })
+        let is_sorted =
+            |isec: &InputSection<E>| isec.rels(self).iter().map(|r| r.r_offset()).is_sorted();
+        let sections: Vec<u32> = if E::IS_RISCV || E::IS_LOONGARCH {
+            self.input_sections()
+                .filter(|isec| isec.is_alive() && isec.is_alloc() && !is_sorted(isec))
                 .map(|isec| isec.shndx)
-                .collect();
-            for shndx in sections {
-                self.rels_mut(shndx).sort_by_key(|r| r.r_offset());
-            }
+                .collect()
+        } else {
+            self.eh_frame_sections
+                .iter()
+                .chain(&self.sframe_sections)
+                .copied()
+                .filter(|&i| !is_sorted(self.section_at(i)))
+                .collect()
+        };
+        for shndx in sections {
+            self.rels_mut(shndx).sort_by_key(|r| r.r_offset());
         }
     }
 
@@ -2003,10 +2109,9 @@ impl<E: Target> ObjectFile<E> {
                 continue;
             }
 
-            let shndx = (!esym.is_abs()).then(|| self.shndx_from(i, esym.st_shndx()));
-
+            // shndx_from maps SHN_ABS to the null section.
+            let shndx = self.shndx_from(i, esym.st_shndx());
             let name: &'static [u8] = if esym.st_type() == STT_SECTION {
-                let shndx = shndx.unwrap();
                 match self.section(shndx) {
                     Some(isec) => isec.name(self),
                     None => self.base.section_name(shndx),
@@ -2021,9 +2126,7 @@ impl<E: Target> ObjectFile<E> {
             sym.set_sym_idx(i as u32);
             sym.set_esym(esym);
             sym.set_rust(self.is_rust_obj);
-            if let Some(shndx) = shndx
-                && let Some(section) = self.section_id(shndx)
-            {
+            if let Some(section) = self.section_id(shndx) {
                 sym.set_input_section(section);
             }
             slots[next].write(sym);
@@ -2553,7 +2656,11 @@ impl<E: Target> ObjectFile<E> {
                             "{self}: {sym}: .eh_frame CIE record with an external data reference is not supported"
                         );
                     }
-                    sym.add_flags(NEEDS_PLT);
+                    // A CIE refers to a personality routine, which an unwinder
+                    // calls indirectly. In a position-dependent executable, the
+                    // routine's address is then that of its canonical PLT entry,
+                    // which starts with a landing pad for IBT and BTI.
+                    sym.add_flags(if ctx.args.pic { NEEDS_PLT } else { NEEDS_CANONICAL });
                 }
             }
         }
@@ -2639,13 +2746,16 @@ impl<E: Target> ObjectFile<E> {
         // Symbols in dead sections and fragments are dropped along with them.
         // A mergeable section dies when it is split into fragments, but its
         // symbols live on; their values are computed from the fragments.
+        // Likewise, symbols of a section folded by ICF point to its leader.
         let is_alive = |sym: &Symbol| -> bool {
             match sym.origin() {
                 OriginValue::Fragment(frag) => ctx.fragment(frag).is_alive(),
                 OriginValue::InputSection(section) => {
                     let isec = ctx.input_section(section);
-                    isec.is_alive() || self.merge_info(isec.shndx as usize).is_some()
+                    let is_merged = self.merge_info(isec.shndx as usize).is_some();
+                    isec.is_alive() || isec.is_icf_removed() || is_merged
                 }
+                _ if sym.is_undef() => !ctx.args.gc_sections || sym.is_gc_marked(),
                 _ => true,
             }
         };
@@ -2662,7 +2772,6 @@ impl<E: Target> ObjectFile<E> {
                     plan.strtab_size += sym.name().len() as u64 + 1;
                     plan.output_sym_indices[i] = plan.num_local_symtab as i32;
                     plan.num_local_symtab += 1;
-                    sym.set_write_to_symtab();
                 }
             }
         }
@@ -2671,11 +2780,15 @@ impl<E: Target> ObjectFile<E> {
         for i in self.base.first_global..self.base.elf_syms.len() {
             let sym_id = self.base.symbols[i];
             let sym = &ctx.symbols[sym_id];
+            // A reference to foo and a definition of foo@@VER in the same
+            // file share a Symbol. With -r, emit only the selected entry.
             if sym.file() == Some(file_id)
+                && (!ctx.args.relocatable || sym.sym_idx() as usize == i)
                 && is_alive(sym)
-                && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
+                && (ctx.args.retain_symbols_file.is_none() || sym.is_retained())
             {
-                plan.strtab_size += sym.name().len() as u64 + 1;
+                let suffix = self.symtab_suffix(ctx, i);
+                plan.strtab_size += (sym.name().len() + suffix.len() + 1) as u64;
                 // Global symbols can be demoted to local symbols based on visibility,
                 // version scripts etc.
                 if sym.is_local(ctx) {
@@ -2685,10 +2798,19 @@ impl<E: Target> ObjectFile<E> {
                     plan.output_sym_indices[i] = plan.num_global_symtab as i32;
                     plan.num_global_symtab += 1;
                 }
-                sym.set_write_to_symtab();
             }
         }
         plan
+    }
+
+    // Keep the version suffix for the next link. --wrap may have changed
+    // the name preceding it.
+    fn symtab_suffix(&self, ctx: &Context<E>, i: usize) -> &'static [u8] {
+        if !ctx.args.relocatable {
+            return b"";
+        }
+        let name = self.base.symbol_name_in(i);
+        &name[crate::symbol::name_len(name)..]
     }
 
     // Returns true if any of the file's .debug_info sections contains a
@@ -2746,22 +2868,19 @@ impl<E: Target> ObjectFile<E> {
     }
 
     /// Produces this file's block of the output symbol table.
-    pub fn populate_symtab(&self, ctx: &Context<E>, id: ObjId, block: &mut SymtabBlock<'_>) {
-        let id = FileId::Obj(id);
-
+    pub fn populate_symtab(&self, ctx: &Context<E>, block: &mut SymtabBlock<'_>) {
         for i in 1..self.base.first_global.min(self.base.symbols.len()) {
-            let sym = &ctx.symbols[self.base.symbols[i]];
-            if sym.write_to_symtab() && self.base.output_sym_indices[i] >= 0 {
-                block.push_local::<E>(ctx, sym);
+            if self.base.output_sym_indices[i] >= 0 {
+                block.push_local::<E>(ctx, &ctx.symbols[self.base.symbols[i]]);
             }
         }
         for i in self.base.first_global..self.base.elf_syms.len() {
-            let sym = &ctx.symbols[self.base.symbols[i]];
-            if sym.file() == Some(id) && sym.write_to_symtab() {
+            if self.base.output_sym_indices[i] >= 0 {
+                let sym = &ctx.symbols[self.base.symbols[i]];
                 if sym.is_local(ctx) {
                     block.push_local::<E>(ctx, sym);
                 } else {
-                    block.push_global::<E>(ctx, sym);
+                    block.push_global(ctx, sym, &[sym.name(), self.symtab_suffix(ctx, i)]);
                 }
             }
         }
@@ -2832,14 +2951,6 @@ impl<'a> SymtabBlock<'a> {
         SymtabBlock { locals, globals, strtab, strtab_base, strtab_len: 0 }
     }
 
-    /// Zeroes reserved space that was not used by emitted symbols.
-    pub fn zero_unused<E: Target>(&mut self) {
-        let size = size_of::<ElfSym<E>>();
-        self.locals.syms[self.locals.len * size..].fill(0);
-        self.globals.syms[self.globals.len * size..].fill(0);
-        self.strtab[self.strtab_len..].fill(0);
-    }
-
     /// Adds a name made of `parts`, returning its `.strtab` offset.
     fn add_string(&mut self, parts: &[&[u8]]) -> u32 {
         let offset = self.strtab_base + self.strtab_len as u64;
@@ -2858,8 +2969,8 @@ impl<'a> SymtabBlock<'a> {
         self.locals.push::<E>(esym, xindex);
     }
 
-    pub fn push_global<E: Target>(&mut self, ctx: &Context<E>, sym: &Symbol) {
-        let st_name = self.add_string(&[sym.name().as_ref()]);
+    pub fn push_global<E: Target>(&mut self, ctx: &Context<E>, sym: &Symbol, name: &[&[u8]]) {
+        let st_name = self.add_string(name);
         let (esym, xindex) = crate::chunks::symtab::to_output_esym(ctx, sym, st_name);
         self.globals.push::<E>(esym, xindex);
     }
@@ -3129,9 +3240,8 @@ impl<E: Target> SharedFile<E> {
         let num_syms = esyms.len() - first;
         self.base.elf_syms = Cow::Owned(Vec::with_capacity(num_syms));
         self.versyms.reserve(num_syms);
-        // These reservations keep recorded slots stable until
-        // gather_symbols(), even while parsing appends symbols. FileList retains the backing files
-        // when duplicate SONAMEs are removed from its live list.
+        // Reserve both arrays before recording the first slot. Appending
+        // the rest of the symbols must not move any slots.
         self.base.symbols.reserve(num_syms);
         self.symbols2.reserve(num_syms);
 
@@ -3208,7 +3318,8 @@ impl<E: Target> SharedFile<E> {
             // Here is how we resolve versioned default symbols. We resolve `foo`
             // and `foo@VERSION` as usual, but with information to forward
             // references to `foo@VERSION` to `foo`. After name resolution, we
-            // visit all symbol references to redirect `foo@VERSION` to `foo`.
+            // visit all symbol references to redirect `foo@VERSION` to `foo`
+            // if `foo` is this file's.
             let (key, alias) = if !has_version {
                 // Unversioned symbol
                 (name, None)
@@ -3223,11 +3334,11 @@ impl<E: Target> SharedFile<E> {
                 // Versioned default symbol
                 (name, Some(versioned_key()))
             };
-            self.base.symbols.push(SymbolId::DISCARDED_COMDAT);
-            self.symbols2.push(SymbolId::NONE);
-            bins.record(key, name.len(), SymbolSlot::new(self.base.symbols.last_mut().unwrap()));
+            let slot = self.base.symbols.push_mut(SymbolId::DISCARDED_COMDAT);
+            let second = self.symbols2.push_mut(SymbolId::NONE);
+            bins.record(key, SymbolSlot::new(slot));
             if let Some(key) = alias {
-                bins.record(key, name.len(), SymbolSlot::new(self.symbols2.last_mut().unwrap()));
+                bins.record(key, SymbolSlot::new(second));
             }
         }
 
@@ -3386,6 +3497,16 @@ impl<E: Target> SharedFile<E> {
         })
     }
 
+    // Like GNU ld, include the symbol version in .symtab so that nm shows foo@VER.
+    fn symtab_name(ctx: &Context<E>, sym: &Symbol) -> [&'static [u8]; 3] {
+        let ver = sym.version(ctx);
+        if sym.ver_idx as u32 > VER_NDX_LAST_RESERVED && !ver.is_empty() {
+            [sym.name(), b"@", ver]
+        } else {
+            [sym.name(), b"", b""]
+        }
+    }
+
     pub fn plan_symtab(&self, ctx: &Context<E>, id: DsoId) -> SymtabPlan {
         let mut plan = SymtabPlan {
             output_sym_indices: vec![-1; self.base.elf_syms.len()],
@@ -3397,22 +3518,22 @@ impl<E: Target> SharedFile<E> {
             let sym = &ctx.symbols[sym_id];
             if sym.file() == Some(FileId::Dso(id))
                 && (sym.is_imported() || sym.is_exported())
-                && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
+                && (ctx.args.retain_symbols_file.is_none() || sym.is_retained())
             {
-                plan.strtab_size += sym.name().len() as u64 + 1;
+                let name = Self::symtab_name(ctx, sym);
+                plan.strtab_size += name.iter().map(|s| s.len() as u64).sum::<u64>() + 1;
                 plan.output_sym_indices[i] = plan.num_global_symtab as i32;
                 plan.num_global_symtab += 1;
-                sym.set_write_to_symtab();
             }
         }
         plan
     }
 
-    pub fn populate_symtab(&self, ctx: &Context<E>, id: DsoId, block: &mut SymtabBlock<'_>) {
-        for &sym_id in &self.base.symbols {
-            let sym = &ctx.symbols[sym_id];
-            if sym.file() == Some(FileId::Dso(id)) && sym.write_to_symtab() {
-                block.push_global::<E>(ctx, sym);
+    pub fn populate_symtab(&self, ctx: &Context<E>, block: &mut SymtabBlock<'_>) {
+        for (i, &sym_id) in self.base.symbols.iter().enumerate() {
+            if self.base.output_sym_indices[i] >= 0 {
+                let sym = &ctx.symbols[sym_id];
+                block.push_global(ctx, sym, &Self::symtab_name(ctx, sym));
             }
         }
     }
@@ -3478,32 +3599,6 @@ pub fn resolved_symbol_rank(sym: &Symbol, is_dso: bool, is_in_archive: bool, pri
         | priority as u64
 }
 
-/// An exclusive view of the symbol table shared by file-parallel passes.
-/// Individual symbols are serialized by their byte-sized spin locks.
-pub struct SymbolEditor<'a> {
-    symbols: &'a [SyncUnsafeCell<Symbol>],
-}
-
-impl<'a> SymbolEditor<'a> {
-    pub(crate) fn new(symbols: &'a mut [Symbol]) -> Self {
-        SymbolEditor { symbols: SyncUnsafeCell::from_mut(symbols) }
-    }
-
-    #[inline]
-    pub(crate) fn with_symbol<R>(&self, id: SymbolId, f: impl FnOnce(&mut Symbol) -> R) -> R {
-        // SAFETY: the editor owns an exclusive borrow of the whole table,
-        // and Symbol::with_resolution_lock serializes accesses to this slot.
-        unsafe { Symbol::with_resolution_lock(self.symbols[id.index()].get(), f) }
-    }
-
-    #[inline]
-    pub(crate) fn skip_dso(&self, id: SymbolId) -> bool {
-        // SAFETY: skip_dso_at reads only the atomic state byte shared with
-        // the resolution lock.
-        unsafe { Symbol::skip_dso_at(self.symbols[id.index()].get()) }
-    }
-}
-
 /// The files and defaults needed while editing symbols during resolution.
 pub struct SymbolResolver<'a, E: Target> {
     editor: SymbolEditor<'a>,
@@ -3514,12 +3609,12 @@ pub struct SymbolResolver<'a, E: Target> {
 
 impl<'a, E: Target> SymbolResolver<'a, E> {
     pub fn new(
-        symbols: &'a mut [Symbol],
+        symbols: &'a mut SymbolTable,
         objs: &'a FileList<ObjectFile<E>>,
         dsos: &'a FileList<SharedFile<E>>,
         default_version: u16,
     ) -> Self {
-        SymbolResolver { editor: SymbolEditor::new(symbols), objs, dsos, default_version }
+        SymbolResolver { editor: symbols.editor(), objs, dsos, default_version }
     }
 
     #[inline]
@@ -3569,7 +3664,7 @@ impl<E: Target> ObjectFile<E> {
 
     // Makes this file's i'th symbol the definition of the global symbol it
     // refers to if it is the best one seen so far.
-    fn resolve_symbol(
+    pub(crate) fn resolve_symbol(
         &self,
         resolver: &SymbolResolver<'_, E>,
         id: ObjId,
@@ -3641,31 +3736,34 @@ impl<E: Target> SharedFile<E> {
         for i in 0..self.base.elf_syms.len() {
             let esym = &self.base.elf_syms[i];
             let sym_id = self.base.symbols[i];
-            if esym.is_undef() || resolver.skip_dso(sym_id) {
+            if esym.is_undef() {
                 continue;
             }
 
             let rank = symbol_resolution_rank(esym, true, false, self.base.priority);
-            resolver.with_symbol(sym_id, |sym| {
-                if rank < resolver.current_rank(sym) {
-                    sym.set_file(FileId::Dso(id));
-                    sym.clear_origin();
-                    sym.value = esym.st_value();
-                    sym.set_sym_idx(i as u32);
-                    sym.set_esym(esym);
-                    sym.ver_idx = self.versyms[i];
-                    sym.set_weak(true);
-                    sym.set_versioned_default(false);
-                    sym.set_rust(false);
-                }
-            });
+            if !resolver.skip_dso(sym_id) {
+                resolver.with_symbol(sym_id, |sym| {
+                    if rank < resolver.current_rank(sym) {
+                        sym.set_file(FileId::Dso(id));
+                        sym.clear_origin();
+                        sym.value = esym.st_value();
+                        sym.set_sym_idx(i as u32);
+                        sym.set_esym(esym);
+                        sym.ver_idx = self.versyms[i];
+                        sym.set_weak(true);
+                        sym.set_versioned_default(false);
+                        sym.set_rust(false);
+                    }
+                });
+            }
 
             // A symbol with the default version is a special case because,
             // unlike other symbols, the symbol can be referred to by two names,
             // `foo` and `foo@VERSION`. Here, we resolve `foo@VERSION` as a
-            // proxy for `foo`.
+            // proxy for `foo`. It stays one even if `foo` is not ours; see
+            // resolve_default_symver().
             let alias_id = self.symbols2[i];
-            if alias_id != SymbolId::NONE && alias_id != sym_id {
+            if alias_id != SymbolId::NONE && alias_id != sym_id && !resolver.skip_dso(alias_id) {
                 resolver.with_symbol(alias_id, |sym| {
                     if rank < resolver.current_rank(sym) {
                         sym.set_file(FileId::Dso(id));
@@ -3678,6 +3776,27 @@ impl<E: Target> SharedFile<E> {
                 });
             }
         }
+    }
+
+    /// Makes `sym`, a proxy `foo@VERSION` for this file's `foo`, a symbol
+    /// of its own. From now on this file has two symbols for the one in
+    /// its symbol table, `foo` and `foo@VERSION`, as if it defined `foo`
+    /// twice, once with a non-default version.
+    pub fn add_default_symver(&mut self, id: SymbolId, sym: &mut Symbol) {
+        let i = sym.sym_idx() as usize;
+        let esym = self.base.elf_syms[i];
+        sym.clear_origin();
+        sym.value = esym.st_value();
+        sym.set_sym_idx(self.base.symbols.len() as u32);
+        sym.ver_idx = self.versyms[i];
+        sym.set_weak(true);
+        sym.set_versioned_default(false);
+
+        self.base.elf_syms.to_mut().push(esym);
+        self.versyms.push(self.versyms[i]);
+        self.base.symbols.push(id);
+        self.symbols2.push(SymbolId::NONE);
+        self.symbols2[i] = SymbolId::NONE;
     }
 }
 
@@ -3696,6 +3815,22 @@ pub fn print_trace_symbol<R: SymbolRecord>(file: &dyn fmt::Display, esym: &R, sy
 mod tests {
     use super::*;
     use crate::arch::X86_64;
+
+    #[test]
+    fn comdat_signature_survives_ownership_changes() {
+        let mut table = SymbolTable::new();
+        let mut group = ComdatGroupRef::new(3, SymbolId::DISCARDED_COMDAT);
+        let mut bins = Bins::new();
+        bins.record(b"f@V", &mut group.signature_and_owner);
+        table.gather(vec![bins], 0);
+        let id = table.lookup(b"f@V").unwrap();
+        assert_eq!(group.new_signature(), id);
+        for owner in [true, false] {
+            group.set_owner(owner);
+            assert_eq!(group.is_owner(), owner);
+            assert_eq!(group.signature(), id);
+        }
+    }
 
     #[test]
     fn parallel_file_iteration_preserves_live_order_and_stable_storage() {

@@ -15,6 +15,7 @@ use mold_common::mem::leak_bytes;
 use mold_common::output_file::OutputFile;
 use mold_common::parallel::stable_partition;
 use mold_common::perf::Counter;
+use mold_common::symbol_map::Bins;
 use mold_common::tar::TarWriter;
 use mold_common::worker_local::WorkerLocal;
 use mold_common::{error, fatal, out, warn};
@@ -38,14 +39,14 @@ use crate::cmdline::{
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{
-    FileId, FileList, ObjId, ObjectFile, ObjectOrigin, SymbolEditor, SymbolResolver,
-    resolved_symbol_rank, symbol_resolution_rank,
+    FileId, FileList, ObjId, ObjectFile, ObjectOrigin, SymbolResolver, resolved_symbol_rank,
+    symbol_resolution_rank,
 };
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
-use crate::linker_script::VersionPattern;
+use crate::linker_script::{VersionPattern, has_wildcard};
 use crate::symbol::{
-    Bins, NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC,
-    NEEDS_TLSGD, Symbol, SymbolId, is_c_identifier,
+    NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC, NEEDS_TLSGD,
+    Symbol, SymbolId, is_c_identifier,
 };
 
 pub fn apply_exclude_libs<E: Target>(ctx: &mut Context<E>) {
@@ -160,7 +161,15 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         chunks.push(ChunkId::GnuDebuglink);
     }
 
-    if ctx.args.shared || !ctx.dsos.is_empty() || ctx.args.pie {
+    // An executable that exports symbols has .dynamic even if it is
+    // statically linked.
+    if ctx.args.shared
+        || !ctx.dsos.is_empty()
+        || ctx.args.pie
+        || ctx.args.export_dynamic
+        || ctx.args.dynamic_list_data
+        || !ctx.dynamic_list_patterns.is_empty()
+    {
         ctx.dynamic = Some(chunks::dynamic::new_header::<E>(&ctx.args));
         chunks.push(ChunkId::Dynamic);
         // If .dynamic exists, .dynsym and .dynstr must exist as well
@@ -288,7 +297,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
     // their sections under --gc-sections; so does the entry point.
     for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined) {
         let id = ctx.symbols.get_or_intern(name);
-        ctx.symbols[id].set_gc_root(true);
+        ctx.symbols[id].set_gc_marked(true);
         if let Some(file) = ctx.symbols[id].file() {
             ctx.file(file).set_reachable(true);
         }
@@ -296,7 +305,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
     // The ELF header and .dynamic refer to the entry point and the --init
     // and --fini functions.
     for id in [ctx.syms.entry, ctx.syms.init, ctx.syms.fini] {
-        ctx.symbols[id].set_gc_root(true);
+        ctx.symbols[id].set_gc_marked(true);
     }
 
     if !ctx.args.undefined_glob.is_empty() {
@@ -315,7 +324,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
         for id in roots {
             let file = ctx.symbols[id].file().unwrap();
             ctx.file(file).set_reachable(true);
-            ctx.symbols[id].set_gc_root(true);
+            ctx.symbols[id].set_gc_marked(true);
         }
     }
 
@@ -344,25 +353,49 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
 // with an at sign (i.e. `foo@VER1`) refers to a different symbol. When a
 // DSO defines `foo` with the default version, symbol resolution makes
 // `foo@VER1` a proxy for `foo` by marking it versioned_default and setting
-// its origin to `foo`. This function redirects every reference to such a
-// proxy to `foo`.
+// its origin to `foo`.
+//
+// If `foo` was resolved to that DSO, the two names are one symbol, and this
+// function redirects every reference to the proxy to `foo`. Otherwise `foo`
+// is another file's, such as a function that wraps the DSO's and calls it
+// as `foo@VER1`, and the proxy becomes the DSO's symbol of its own, as if
+// its version were not the default.
 fn resolve_default_symver<E: Target>(ctx: &mut Context<E>) {
     let Context { objs, dsos, symbols, .. } = ctx;
-    objs.par_iter_mut().for_each(|file| {
-        let start = file.base.first_global.min(file.base.symbols.len());
-        for id in &mut file.base.symbols[start..] {
-            if symbols[*id].is_versioned_default() {
-                *id = symbols[*id].symbol_origin().unwrap();
-            }
+
+    // Redirects a reference to a proxy, or returns the proxy if `foo` is
+    // another file's.
+    let redirect = |id: &mut SymbolId| {
+        let sym = &symbols[*id];
+        if !sym.is_versioned_default() {
+            return None;
         }
-    });
-    dsos.par_iter_mut().for_each(|file| {
-        for id in &mut file.base.symbols {
-            if symbols[*id].is_versioned_default() {
-                *id = symbols[*id].symbol_origin().unwrap();
-            }
+        let origin = sym.symbol_origin().unwrap();
+        if symbols[origin].file() == sym.file() {
+            *id = origin;
+            return None;
         }
-    });
+        Some(*id)
+    };
+
+    let mut proxies: Vec<SymbolId> = objs
+        .par_iter_mut()
+        .flat_map_iter(|file| {
+            let start = file.base.first_global.min(file.base.symbols.len());
+            file.base.symbols[start..].iter_mut().filter_map(redirect)
+        })
+        .collect();
+    proxies.par_extend(
+        dsos.par_iter_mut().flat_map_iter(|file| file.base.symbols.iter_mut().filter_map(redirect)),
+    );
+
+    for id in proxies {
+        let sym = &mut symbols[id];
+        if sym.is_versioned_default() {
+            let Some(FileId::Dso(dso)) = sym.file() else { unreachable!() };
+            dsos[dso.index()].add_default_symver(id, sym);
+        }
+    }
 }
 
 fn clear_symbol<E: Target>(sym: &mut Symbol) {
@@ -376,6 +409,7 @@ fn clear_symbol<E: Target>(sym: &mut Symbol) {
     sym.set_imported(false);
     sym.set_exported(false);
     sym.set_versioned_default(false);
+    sym.set_shares_dynsym(false);
 }
 
 /// Resets the resolution of every global symbol. Local symbols belong to
@@ -420,7 +454,7 @@ pub fn gather_symbols<E: Target>(ctx: &mut Context<E>) {
     // Each hash shard is populated by one thread and writes directly to the
     // stable slots recorded while files were parsed, so no synchronization
     // or final scatter pass is needed.
-    symbols.gather_symbol_slots(&bins, additional_capacity);
+    symbols.gather_symbol_slots(bins, additional_capacity);
 }
 
 fn current_rank<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u64 {
@@ -438,7 +472,7 @@ fn current_rank<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u64 {
 fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_reachable: bool) {
     let _t = ctx.timer("resolve_symbols_pass");
     let Context { objs, dsos, symbols, default_version, .. } = ctx;
-    let resolver = SymbolResolver::new(symbols.as_mut_slice(), objs, dsos, *default_version);
+    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
     files.par_iter().for_each(|&id| match id {
         FileId::Obj(id) => {
             let file = &objs[id.index()];
@@ -453,6 +487,17 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_
             }
         }
     });
+
+    // The compiler may replace a preempted IR definition with a reference.
+    // Resolve that symbol as if its archive member were already extracted.
+    // mark_live_objects will extract the member if it is still needed.
+    if !only_reachable {
+        for (id, i) in std::mem::take(ctx.lto_archive_defs.get_mut().unwrap()) {
+            let file = &objs[id.index()];
+            let i = i as usize;
+            file.resolve_symbol(&resolver, id, i, file.base.symbols[i], false);
+        }
+    }
 }
 
 /// Runs the rare retry of symbol resolution for hidden symbols, ignoring DSO
@@ -460,7 +505,7 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_
 fn resolve_skip_dso_symbols_pass<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("resolve_symbols_pass");
     let Context { objs, dsos, symbols, default_version, .. } = ctx;
-    let resolver = SymbolResolver::new(symbols.as_mut_slice(), objs, dsos, *default_version);
+    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
     objs.par_iter().for_each(|file| {
         file.resolve_skip_dso_symbols(&resolver, file.id());
     });
@@ -479,72 +524,25 @@ fn parse_input_sections<E: Target>(ctx: &mut Context<E>) {
     // Ordinary global signatures already refer to the files' symbols; record
     // the other signatures for interning while each file's metadata is hot.
     let t = ctx.timer("read_section_metadata");
-    let (bins, pending): (Vec<_>, Vec<_>) = {
-        let Context { objs, symbols, .. } = ctx;
-        // Reuse each worker's buffers across jobs, locking once per file.
-        let work = WorkerLocal::new(|| (Bins::new(), Vec::new()));
-        objs.par_iter_mut().for_each(|file| {
-            let mut local = work.get();
-            let (bins, pending) = &mut *local;
-            if file.base.is_reachable() {
-                if file.base.mf.is_some() && !file.is_lto_input() && !file.sections_parsed {
-                    file.read_section_metadata();
-                }
-                let priority = file.base.priority;
-                let is_lto_output = file.origin == ObjectOrigin::LtoOutput;
-                for group in &mut file.comdat_groups {
-                    if group.signature() != SymbolId::DISCARDED_COMDAT {
-                        let sym = &symbols[group.signature()];
-                        // A group claimed by an IR file belongs to the LTO result, so only an
-                        // LTO-generated file may own it. LLVM keeps claimed groups in its output;
-                        // GCC emits their contents without a group, so no file owns them.
-                        if !sym.comdat_claimed_by_ir() || is_lto_output {
-                            sym.record_comdat_owner(priority);
-                        }
-                    }
-                }
-                // Exceptional signatures name their group by file and index.
-                for signature in &file.pending_comdat_signatures {
-                    let group = (file.id(), signature.group_idx);
-                    bins.record(signature.key, signature.name_len as usize, group);
-                    pending.push(group);
-                }
-            }
-        });
-        work.into_values().unzip()
-    };
-
+    let Context { objs, symbols, timers, .. } = ctx;
+    let work = WorkerLocal::new(|| (Bins::new(), Vec::new()));
+    objs.par_iter_mut().for_each(|file| {
+        let (bins, pending) = &mut *work.get();
+        file.register_comdat_signatures(symbols, bins, pending);
+    });
+    let (bins, pending): (Vec<_>, Vec<_>) = work.into_values().unzip();
     drop(t);
 
-    // Intern the signature symbols all at once, as for the files' own symbols.
-    let t = ctx.timer("comdat_signatures");
-    {
-        let Context { objs, symbols, .. } = ctx;
-        symbols.gather(&bins, 0, |(file, group_idx): (ObjId, u32), id| {
-            objs[file.index()].comdat_groups[group_idx as usize].set_signature(id);
-        });
+    let t = timers.start("comdat_signatures");
+    symbols.gather(bins, 0);
 
-        // Signatures just interned could not participate in the metadata
-        // traversal above. Record them now.
-        pending.into_par_iter().flatten().for_each(|(file, group_idx)| {
-            let file = &objs[file.index()];
-            let sym = &symbols[file.comdat_groups[group_idx as usize].signature()];
-            if !sym.comdat_claimed_by_ir() || file.origin == ObjectOrigin::LtoOutput {
-                sym.record_comdat_owner(file.base.priority);
-            }
-        });
-        objs.par_iter_mut().for_each(|file| file.pending_comdat_signatures = Vec::new());
-    }
-
-    // IR objects name their COMDAT groups per symbol.
-    for file in &mut ctx.objs {
-        for i in 0..file.lto_comdat_keys.len() {
-            if let (Some(key), None) = (file.lto_comdat_keys[i], file.lto_comdat_signatures[i]) {
-                let sig = ctx.symbols.intern(key);
-                file.lto_comdat_signatures[i] = Some(sig);
-            }
-        }
-    }
+    // Record claims for the signatures just interned.
+    pending.into_par_iter().flatten().for_each(|(file, group_idx)| {
+        let file = &objs[file.index()];
+        let sig = file.comdat_groups[group_idx as usize].new_signature();
+        symbols[sig]
+            .record_comdat_owner(file.base.priority, file.origin == ObjectOrigin::LtoOutput);
+    });
 
     drop(t);
 
@@ -664,9 +662,6 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     // symbol, and then mark reachable objects to decide which files to
     // include in the output.
     resolve_symbols_pass(ctx, &files, false);
-    let t = ctx.timer("resolve_default_symver");
-    resolve_default_symver(ctx);
-    drop(t);
     let t = ctx.timer("mark_live_objects");
     mark_live_objects(ctx);
     drop(t);
@@ -687,9 +682,8 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
             break;
         }
         for &id in &hidden {
-            let sym = &mut ctx.symbols[id];
-            sym.set_skip_dso(true);
-            clear_symbol::<E>(sym);
+            ctx.symbols.set_skip_dso(id);
+            clear_symbol::<E>(&mut ctx.symbols[id]);
         }
         resolve_skip_dso_symbols_pass(ctx);
 
@@ -722,6 +716,11 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
 
     // Redo symbol resolution
     resolve_symbols_pass(ctx, &files, true);
+
+    // Only now is it known which file each symbol is resolved to.
+    let t = ctx.timer("resolve_default_symver");
+    resolve_default_symver(ctx);
+    drop(t);
 }
 
 /// Removes unreachable files from the live file lists.
@@ -750,12 +749,10 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     // The compiler backend needs to know how symbols are resolved, so
     // compute symbol visibility, import/export bits, etc. early.
     apply_version_script(ctx);
-    parse_symbol_version(ctx);
     compute_import_export(ctx);
 
-    // If multiple IR object files define the same symbol, the LTO backend
-    // would choose one of them randomly instead of reporting an error.
-    // So we need to check for duplicate symbols before doing LTO.
+    // Check for duplicate symbols before LTO, as the LTO backend may
+    // silently discard an IR definition in favor of another definition.
     if !ctx.args.allow_multiple_definition {
         check_duplicate_symbols(ctx);
     }
@@ -898,7 +895,7 @@ pub fn create_merged_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("reattach_section_pieces");
     let Context { objs, symbols, merged_sections, .. } = ctx;
 
-    let editor = SymbolEditor::new(symbols.as_mut_slice());
+    let editor = symbols.editor();
     let dummies: Vec<_> = objs
         .par_iter_mut()
         .map(|file| {
@@ -978,7 +975,10 @@ fn output_name<E: Target>(
     name: &'static BStr,
     flags: u64,
 ) -> &'static BStr {
-    if args.relocatable && !args.relocatable_merge_sections {
+    // With -r, pass .gnu.linkonce.* section names through unchanged
+    // even if --relocatable-merge-sections is specified.
+    if args.relocatable && (!args.relocatable_merge_sections || name.starts_with(b".gnu.linkonce."))
+    {
         return name;
     }
     if !args.unique.is_empty() && args.unique.find(name) != -1 {
@@ -997,9 +997,7 @@ fn output_name<E: Target>(
     }
 
     if args.z_keep_text_section_prefix {
-        for prefix in
-            [".text.hot.", ".text.unknown.", ".text.unlikely.", ".text.startup.", ".text.exit."]
-        {
+        for prefix in [".text.hot.", ".text.unknown.", ".text.unlikely."] {
             let stem = &prefix[..prefix.len() - 1];
             if name == stem.as_bytes() || name.starts_with(prefix.as_bytes()) {
                 return BStr::new(stem.as_bytes());
@@ -1007,7 +1005,13 @@ fn output_name<E: Target>(
         }
     }
 
+    // The compiler puts functions that run only at startup, such as
+    // constructors of global objects, into .text.startup and those that
+    // run only at exit into .text.exit. We keep them out of .text so that
+    // they are not scattered over it.
     const PREFIXES: &[&str] = &[
+        ".text.startup.",
+        ".text.exit.",
         ".text.",
         ".data.rel.ro.",
         ".data.",
@@ -1027,6 +1031,16 @@ fn output_name<E: Target>(
         ".sbss.",
         ".srodata.",
         ".gnu.build.attributes.",
+        ".gnu.linkonce.t.",
+        ".gnu.linkonce.r.",
+        ".gnu.linkonce.d.rel.ro.",
+        ".gnu.linkonce.d.",
+        ".gnu.linkonce.b.",
+        ".gnu.linkonce.s.",
+        ".gnu.linkonce.sb.",
+        ".gnu.linkonce.td.",
+        ".gnu.linkonce.tb.",
+        ".gnu.linkonce.wi.",
     ];
     for prefix in PREFIXES {
         let stem = &prefix[..prefix.len() - 1];
@@ -1037,7 +1051,7 @@ fn output_name<E: Target>(
     name
 }
 
-fn output_section_key<E: Target>(
+fn output_name_and_type<E: Target>(
     args: &crate::cmdline::Args,
     isec: &crate::input_sections::InputSection<E>,
     name: &'static BStr,
@@ -1064,7 +1078,7 @@ fn output_section_key<E: Target>(
     (name, canonicalize_type::<E>(name, sh_type))
 }
 
-type OutputSectionKey = (&'static BStr, u32);
+type OutputSectionKey = (&'static BStr, u32, bool);
 
 /// One file's contribution to an output section while members are gathered.
 #[derive(Default)]
@@ -1101,6 +1115,7 @@ fn is_relro<E: Target>(osec: &OutputSection<E>) -> bool {
     let ty = osec.hdr.shdr.sh_type.get();
     let flags = osec.hdr.shdr.sh_flags.get();
     name == b".toc"
+        || name == b".openbsd.randomdata"
         || name.ends_with(b".rel.ro")
         || name.ends_with(b".rel.ro.hot")
         || name.ends_with(b".rel.ro.unlikely")
@@ -1116,6 +1131,11 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("create_output_sections");
     let ctors_in_init_array = has_ctors_and_init_array(ctx);
     let first_new = ctx.output_sections.len();
+
+    let mut clear_flags = SHF_MERGE | SHF_STRINGS | SHF_COMPRESSED;
+    if !ctx.args.relocatable {
+        clear_flags |= SHF_GNU_RETAIN;
+    }
 
     // Keep a cache per worker so it is reused across Rayon jobs. Each mutex
     // is locked once per file, without contention between workers.
@@ -1148,8 +1168,7 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
                     } else {
                         shdrs[isec.shndx as usize].sh_type.get()
                     };
-                    let sh_flags = isec.sh_flags
-                        & !(SHF_MERGE | SHF_STRINGS | SHF_COMPRESSED | SHF_GNU_RETAIN) as u64;
+                    let sh_flags = isec.sh_flags & !(clear_flags as u64);
 
                     if args.relocatable && sh_flags & SHF_GROUP as u64 != 0 {
                         // COMDAT group members keep their own output sections
@@ -1165,13 +1184,16 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
                         continue;
                     }
 
-                    let key =
-                        output_section_key::<E>(args, isec, name, sh_type, ctors_in_init_array);
+                    // With -r, keep retained sections separate so the next
+                    // link can discard other sections of the same name.
+                    let (name, ty) =
+                        output_name_and_type::<E>(args, isec, name, sh_type, ctors_in_init_array);
+                    let key = (name, ty, sh_flags & SHF_GNU_RETAIN as u64 != 0);
                     let cached = cache.entry(key).or_insert_with(|| {
                         let mut shared = shared.lock().unwrap();
                         let (map, sections) = &mut *shared;
                         let section = *map.entry(key).or_insert_with(|| {
-                            sections.push(OutputSection::<E>::new(key.0, key.1));
+                            sections.push(OutputSection::<E>::new(name, ty));
                             OutputSectionId::new(sections.len() as u32 - 1)
                         });
                         CachedOutputSection { section, file: None, group: 0 }
@@ -1307,10 +1329,12 @@ pub fn create_internal_file<E: Target>(ctx: &mut Context<E>) {
     for (name, _) in &ctx.args.defsyms {
         add(&mut ctx.symbols, &mut obj, name);
     }
-    // Add --section-order symbols
-    for order in &ctx.args.section_order {
-        if let SectionOrder::Symbol(name) = order {
-            add(&mut ctx.symbols, &mut obj, name);
+    // --section-order symbols get their values during address assignment.
+    if !ctx.args.relocatable {
+        for order in &ctx.args.section_order {
+            if let SectionOrder::Symbol(name) = order {
+                add(&mut ctx.symbols, &mut obj, name);
+            }
         }
     }
 
@@ -1471,16 +1495,23 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     resolve_internal_symbols(ctx);
 
-    // Make all synthetic symbols relative ones by associating them with
-    // a dummy output section.
+    // Give synthetic symbols a dummy output section and bind them locally.
+    // PROVIDE symbols have their own sections and may be preemptible.
+    let provided: HashSet<_> = ctx.provides.iter().map(|p| p.sym).collect();
     for i in 0..ctx.objs[obj_id.index()].base.symbols.len() {
         let id = ctx.objs[obj_id.index()].base.symbols[i];
-        if ctx.symbols[id].file() == Some(FileId::Obj(obj_id)) {
+        if ctx.symbols[id].file() == Some(FileId::Obj(obj_id)) && !provided.contains(&id) {
             ctx.set_symbol_output_chunk(id, ChunkId::Symtab).set_imported(false);
         }
     }
 
-    // Handle --defsym symbols.
+    // Relocation scanning needs to know which symbols are absolute.
+    evaluate_provides(ctx);
+    prepare_defsyms(ctx);
+}
+
+/// Set the type of each --defsym alias and mark absolute symbols.
+pub fn prepare_defsyms<E: Target>(ctx: &mut Context<E>) {
     for (i, (name, value)) in ctx.args.defsyms.iter().enumerate() {
         let sym1 = ctx.symbols.get_or_intern(name);
         match value {
@@ -1493,7 +1524,15 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
                     error!("--defsym: undefined symbol: {}", ctx.symbols[sym2]);
                     continue;
                 }
+
+                // With -r, a common symbol's value is its alignment.
+                if ctx.args.relocatable && ctx.symbols[sym2].is_common() {
+                    error!("--defsym: cannot alias common symbol {} with -r", ctx.symbols[sym2]);
+                    continue;
+                }
+
                 let sym2_esym = ctx.symbols[sym2].esym(ctx);
+                let obj_id = ctx.internal_obj.unwrap();
                 let obj = &mut ctx.objs[obj_id.index()];
                 let esym = &mut obj.base.elf_syms.to_mut()[i + 1];
                 esym.set_type(sym2_esym.st_type());
@@ -1510,6 +1549,78 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
             DefsymValue::Addr(_) => ctx.symbols[sym1].clear_origin(),
         }
     }
+}
+
+/// PROVIDE defines a symbol only if it is referenced and no input object
+/// defines it. Keep just the definitions we need to evaluate after layout.
+pub fn add_provided_symbols<E: Target>(ctx: &mut Context<E>) {
+    ctx.provides.retain(|p| !matches!(ctx.symbols[p.sym].file(), Some(FileId::Obj(_))));
+    if ctx.provides.is_empty() {
+        return;
+    }
+    let _t = ctx.timer("add_provided_symbols");
+
+    let candidates: HashSet<_> = ctx.provides.iter().map(|p| p.sym).collect();
+    let mut referenced: HashSet<_> = ctx
+        .objs
+        .par_iter()
+        .flat_map_iter(|file| {
+            (file.base.first_global..file.base.elf_syms.len()).filter_map(|i| {
+                let id = file.base.symbols[i];
+                (file.base.elf_syms[i].is_undef() && candidates.contains(&id)).then_some(id)
+            })
+        })
+        .collect();
+
+    let defsym_refs = ctx.args.defsyms.iter().filter_map(|(_, val)| match val {
+        DefsymValue::Symbol(target) => Some(target),
+        DefsymValue::Addr(_) => None,
+    });
+    for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined).chain(defsym_refs) {
+        if let Some(id) = ctx.symbols.lookup(name) {
+            referenced.insert(id);
+        }
+    }
+
+    // If multiple PROVIDEs name the same symbol, the first one wins.
+    ctx.provides.retain(|p| referenced.remove(&p.sym));
+    let obj = &mut ctx.objs[ctx.internal_obj.unwrap().index()];
+    for p in &ctx.provides {
+        let mut esym = ElfSym::<E>::default();
+        esym.set_st_value(0xdeadbeef);
+        esym.set_st_shndx(SHN_ABS);
+        esym.set_type(STT_NOTYPE);
+        esym.set_bind(STB_GLOBAL);
+        esym.set_visibility(if p.hidden { STV_HIDDEN } else { STV_DEFAULT });
+        if p.hidden {
+            ctx.symbols[p.sym].merge_visibility(STV_HIDDEN);
+        }
+        obj.base.symbols.push(p.sym);
+        obj.base.elf_syms.to_mut().push(esym);
+    }
+    resolve_internal_symbols(ctx);
+}
+
+fn evaluate_provides<E: Target>(ctx: &mut Context<E>) {
+    if ctx.provides.is_empty() {
+        return;
+    }
+    for i in 0..ctx.provides.len() {
+        let p = &ctx.provides[i];
+        let sym = p.sym;
+        let Ok((chunk, value)) = p.expr.evaluate(ctx) else {
+            // With --noinhibit-exec, keep the binding used to scan relocations.
+            ctx.symbols[sym].value = 0;
+            continue;
+        };
+        if let Some(chunk) = chunk {
+            ctx.set_symbol_output_chunk(sym, chunk);
+        } else {
+            ctx.symbols[sym].clear_origin();
+        }
+        ctx.symbols[sym].value = value;
+    }
+    mold_common::error::checkpoint();
 }
 
 pub fn apply_section_align<E: Target>(ctx: &mut Context<E>) {
@@ -1542,6 +1653,21 @@ pub fn check_cet_errors<E: Target>(ctx: &Context<E>) {
                     error!("{file}: -cet-report=error: missing GNU_PROPERTY_X86_FEATURE_1_{name}");
                 }
             }
+        }
+    }
+}
+
+pub fn check_arm_vfp_args<E: Target>(ctx: &Context<E>) {
+    let mut first = None;
+    for file in &ctx.objs {
+        let Some(args) = file.arm_vfp_args else { continue };
+        let (other, prev) = *first.get_or_insert((file, args));
+        if args != prev {
+            error!(
+                "{file} and {other} use incompatible floating-point ABIs \
+                 (Tag_ABI_VFP_args: {args} vs {prev})"
+            );
+            return;
         }
     }
 }
@@ -1589,6 +1715,60 @@ pub fn check_arm64_feature_errors<E: Target>(ctx: &Context<E>) {
                     "{file}: -z gcs-report-dynamic=error: missing GNU_PROPERTY_AARCH64_FEATURE_1_GCS"
                 );
             }
+        }
+    }
+}
+
+// --section-start can place a section anywhere, including inside another
+// section. Check only the final layout, as relaxation can shrink sections.
+pub fn check_section_overlaps<E: Target>(ctx: &Context<E>) {
+    if ctx.args.section_start.is_empty() {
+        return;
+    }
+
+    let mut chunks = chunks::loadable_chunks(ctx);
+    chunks.retain(|&id| ctx.chunk_header(id).shdr.sh_size.get() != 0);
+
+    for &[a, b] in chunks.array_windows() {
+        let a = ctx.chunk_header(a);
+        let b = ctx.chunk_header(b);
+        let start = a.shdr.sh_addr.get();
+        let end = start + a.shdr.sh_size.get();
+        let next = b.shdr.sh_addr.get();
+        if next < end {
+            error!(
+                "section {} [{start:#x}, {end:#x}) overlaps section {} [{next:#x}, {:#x})",
+                a.name,
+                b.name,
+                next + b.shdr.sh_size.get()
+            );
+            return;
+        }
+    }
+}
+
+// A segment that is both writable and executable is a security risk, so
+// GNU ld warns about a PT_LOAD with all of the read, write and execute
+// permissions unless it has no size. --no-warn-rwx-segments turns the
+// warning off and --error-rwx-segments turns it into an error. We do the
+// same. Such a segment comes from a section that is writable and
+// executable or from --omagic. GNU ld also reports an executable PT_TLS,
+// which we never create.
+pub fn check_rwx_segments<E: Target>(ctx: &Context<E>) {
+    let Some(phdr) = &ctx.phdr else { return };
+    if !ctx.args.warn_rwx_segments {
+        return;
+    }
+
+    let is_rwx = |p: &ElfPhdr<E>| {
+        p.p_type() == PT_LOAD && p.p_flags() == (PF_R | PF_W | PF_X) && p.p_memsz() != 0
+    };
+    if phdr.phdrs.iter().any(is_rwx) {
+        let output = ctx.args.output.display();
+        if ctx.args.error_rwx_segments {
+            error!("{output} has a LOAD segment with RWX permissions");
+        } else {
+            warn!("{output} has a LOAD segment with RWX permissions");
         }
     }
 }
@@ -1658,21 +1838,12 @@ pub fn print_dependencies<E: Target>(ctx: &Context<E>) {
 }
 
 fn create_response_file<E: Target>(ctx: &Context<E>) -> Vec<u8> {
-    fn argument(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.push(b'"');
-        for &byte in bytes {
-            if byte == b'"' || byte == b'\\' {
-                out.push(b'\\');
-            }
-            out.push(byte);
-        }
-        out.extend_from_slice(b"\"\n");
-    }
+    use mold_common::response_file::append_argument;
 
     let cwd = std::env::current_dir().unwrap_or_default();
     let bytes = cwd.as_os_str().as_encoded_bytes();
     let mut out = b"-C\n".to_vec();
-    argument(&mut out, bytes.strip_prefix(b"/").unwrap_or(bytes));
+    append_argument(&mut out, bytes.strip_prefix(b"/").unwrap_or(bytes));
     if bytes != b"/" {
         out.extend_from_slice(b"--chroot ..");
         for _ in 1..bytes.iter().filter(|&&b| b == b'/').count() {
@@ -1683,7 +1854,7 @@ fn create_response_file<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     for arg in &ctx.cmdline_args[1..] {
         let arg = arg.as_encoded_bytes();
         if arg != b"-repro" && arg != b"--repro" {
-            argument(&mut out, arg);
+            append_argument(&mut out, arg);
         }
     }
     out
@@ -1758,11 +1929,12 @@ pub fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
             if file.is_lto_input() && file.lto_comdat_discarded[i] {
                 continue;
             }
-            // Skip if one side is an LTO IR object and the other is not.
-            // The LTO backend resolves conflicts between IR and regular objects
-            // on its own; only IR-vs-IR duplicates need to be caught here.
+            // An archive member extracted before LTO may no longer be
+            // needed afterwards. In that case, check for conflicts between
+            // IR and regular objects only after LTO.
             if let FileId::Obj(o) = owner
                 && ctx.objs[o.index()].is_lto_input() != file.is_lto_input()
+                && (file.base.as_needed || ctx.objs[o.index()].base.as_needed)
             {
                 continue;
             }
@@ -2437,6 +2609,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
                     if esym.is_weak() { " weak" } else { "" }
                 );
             }
+            let is_imported = is_imported && (!ctx.args.gc_sections || sym.is_gc_marked());
             let default_version = ctx.default_version;
             let is_rust = ctx.objs[obj_id.index()].is_rust_obj;
             let sym = &mut ctx.symbols[id];
@@ -2605,7 +2778,7 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
         };
 
         // An executable without .dynamic has no dynamic symbol table even
-        // if --export-dynamic or --dynamic-list exports symbols.
+        // if a version script exports symbols.
         if (is_imported || is_exported) && ctx.dynamic.is_some() {
             ctx.dynsym.add_symbol(&mut ctx.symbols, id);
         }
@@ -2786,6 +2959,12 @@ pub fn sort_dynsyms<E: Target>(ctx: &mut Context<E>) {
     ctx.dynsym.dynstr_entries = dynstr_entries;
     ctx.dynsym.symbols[1..].par_iter_mut().zip(syms).for_each(|(slot, id)| *slot = Some(id));
 
+    // A symbol that shares another's dynamic symbol takes its index.
+    for &(id, alias) in &ctx.symver_aliases {
+        let idx = ctx.symbols[alias].dynsym_idx(&ctx.symbols).unwrap();
+        *ctx.symbols.aux_mut(id).dynsym_idx.get_mut() = idx;
+    }
+
     // ELF's symbol table sh_info holds the index of the first global symbol.
     ctx.dynsym.hdr.shdr.sh_info.set(num_locals as u32 + 1);
 }
@@ -2838,7 +3017,6 @@ pub fn apply_version_script<E: Target>(ctx: &mut Context<E>) {
     let mut patterns: Vec<&VersionPattern> = ctx.version_patterns.iter().collect();
     patterns.sort_by_key(|p| p.ver_idx as u32 != VER_NDX_LOCAL);
 
-    let has_wildcard = |s: &[u8]| s.iter().any(|&c| matches!(c, b'*' | b'?' | b'['));
     let mut priority = 0;
     for (i, v) in patterns.iter().enumerate() {
         if i > 0 && v.ver_idx != patterns[i - 1].ver_idx {
@@ -2901,12 +3079,13 @@ pub fn apply_version_script<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
+fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
     let args = &ctx.args;
-    if !args.shared {
+    if !args.shared && args.version_definitions.is_empty() {
         return;
     }
     let _t = ctx.timer("parse_symbol_version");
+    ctx.symver_aliases.clear();
 
     let verdefs: HashMap<&[u8], u16> = args
         .version_definitions
@@ -2939,6 +3118,9 @@ pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
         let file = &ctx.objs[obj.index()];
         let file_id = FileId::Obj(obj);
         let id = file.base.symbols[i];
+        if !args.shared && !ctx.symbols[id].is_exported() {
+            continue;
+        }
 
         // Match VERSION part of symbol foo@VERSION with version definitions.
         let name = file.base.symbol_name_in(i);
@@ -2957,6 +3139,13 @@ pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
             continue;
         }
         let Some(&ver_idx) = verdefs.get(ver) else {
+            // Static libraries such as libaio.a may contain .symver directives
+            // whose versions are defined only when building the shared library.
+            // In an executable, export such symbols without a version.
+            if !args.shared {
+                ctx.symbols[id].ver_idx = VER_NDX_GLOBAL as u16;
+                continue;
+            }
             error!(
                 "{}: symbol {} has undefined version {}",
                 file,
@@ -2984,6 +3173,17 @@ pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
                     || (v2 & !VERSYM_HIDDEN) == (ver_idx as u32 & !VERSYM_HIDDEN)
                 {
                     ctx.symbols[id2].ver_idx = VER_NDX_LOCAL as u16;
+                    ctx.symbols[id2].set_exported(false);
+                }
+
+                // If they are one definition, as `.symver foo, foo@VERSION`
+                // makes them, `foo` may be reached through `foo@VERSION` if it
+                // is not exported itself (compute_import_export()).
+                let esyms = &file.base.elf_syms;
+                if file.shndx_at(i) == file.shndx_at(sym2_idx)
+                    && esyms[i].st_value() == esyms[sym2_idx].st_value()
+                {
+                    ctx.symver_aliases.push((id2, id));
                 }
             }
         }
@@ -3019,18 +3219,17 @@ fn is_protected<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
     if sym.visibility() == STV_PROTECTED {
         return true;
     }
+    let is_func = matches!(sym.ty(), STT_FUNC | STT_GNU_IFUNC);
     match ctx.args.bsymbolic {
         BsymbolicKind::All => true,
         BsymbolicKind::None => false,
-        BsymbolicKind::Functions => sym.ty() == STT_FUNC,
+        BsymbolicKind::Functions => is_func,
         BsymbolicKind::NonWeak => !sym.is_weak(),
-        BsymbolicKind::NonWeakFunctions => !sym.is_weak() && sym.ty() == STT_FUNC,
+        BsymbolicKind::NonWeakFunctions => !sym.is_weak() && is_func,
     }
 }
 
-pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
-    let _t = ctx.timer("compute_import_export");
-
+fn mark_dynamic_symbols<E: Target>(ctx: &mut Context<E>) {
     // If we are creating an executable, we want to export symbols referenced
     // by DSOs unless they are explicitly marked as local by a version script.
     if !ctx.args.shared {
@@ -3055,9 +3254,12 @@ pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
         for (i, &id) in file.base.global_symbols().iter().enumerate() {
             let sym = &ctx.symbols[id];
 
-            // If we are using a symbol in a DSO, we need to import it.
+            // With --gc-sections, import DSO symbols as we visit live
+            // sections. Only GC roots need to be imported here.
             if let Some(FileId::Dso(_)) = sym.file() {
-                sym.set_imported_shared();
+                if !ctx.args.gc_sections || sym.is_gc_marked() {
+                    sym.set_imported_shared();
+                }
 
                 // Shared symbols remain weak only if every undefined
                 // reference is weak. Fragment dummies have no ElfSym.
@@ -3121,7 +3323,7 @@ pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
             }
             continue;
         }
-        if p.pattern.iter().any(|&c| matches!(c, b'*' | b'?' | b'[')) {
+        if has_wildcard(p.pattern) {
             if !matcher.add(p.pattern, 1) {
                 fatal!(
                     "{}: invalid dynamic list entry: {}",
@@ -3153,6 +3355,39 @@ pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
             }
         });
     }
+}
+
+pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timer("compute_import_export");
+
+    // In a shared object, .symver can cause a symbol to be exported.
+    // In an executable, it only applies to symbols we'd export anyway.
+    if ctx.args.shared {
+        parse_symbol_version(ctx);
+        mark_dynamic_symbols(ctx);
+    } else {
+        mark_dynamic_symbols(ctx);
+        parse_symbol_version(ctx);
+    }
+
+    // A `foo` that is not exported may still have its definition exported
+    // as `foo@VERSION` (parse_symbol_version()). References to `foo` must
+    // then be as preemptible as those to `foo@VERSION`, so `foo` shares that
+    // dynamic symbol: the first such one, as in GNU ld and lld. Only the
+    // pairs that share are kept, for sort_dynsyms().
+    ctx.symver_aliases.retain(|&(id, alias)| {
+        let sym = &ctx.symbols[id];
+        let shares = !sym.is_exported()
+            && !sym.shares_dynsym()
+            && sym.visibility() == STV_DEFAULT
+            && ctx.symbols[alias].is_imported();
+        if shares {
+            let sym = &mut ctx.symbols[id];
+            sym.set_imported(true);
+            sym.set_shares_dynsym(true);
+        }
+        shares
+    });
 }
 
 // Compute the "address-taken" bit for each input section.
@@ -3259,7 +3494,11 @@ pub fn compute_address_significance<E: Target>(ctx: &Context<E>) {
 //   .rela.dyn
 //   .rela.plt
 //   <readonly data>
-//   <code>
+//   .init
+//   .fini
+//   .text.startup
+//   .text.exit
+//   <other code>
 //   <tdata>
 //   <tbss>
 //   <writable relro data>
@@ -3287,12 +3526,12 @@ pub fn compute_address_significance<E: Target>(ctx: &Context<E>) {
 // other debug sections, so we create it after completing other parts
 // of the output file and append it to the very end of the file.
 //
-// A PT_NOTE segment will contain multiple .note sections if they exist,
-// but there's no way to represent a gap between .note sections.
-// Therefore, we sort .note sections by decreasing alignment
-// requirement. I believe each .note section size is a multiple of its
-// alignment, so by sorting them by alignment, we should be able to
-// avoid a gap between .note sections.
+// Sort .note sections by alignment so that those with the same
+// alignment are adjacent and can share a PT_NOTE segment.
+//
+// .init, .fini, .text.startup and .text.exit contain code that runs
+// only at startup or at exit. They are placed at the beginning of the
+// code so that the loader can page them in together.
 //
 // .toc is placed right after .got for PPC64. The PPC-specific .toc
 // section contains data that may be accessed with a 16-bit offset
@@ -3344,6 +3583,10 @@ fn sort_output_sections_regular<E: Target>(ctx: &mut Context<E>) {
             return -(hdr.shdr.sh_addralign.get() as i64);
         }
         match id {
+            _ if hdr.name == b".init" => -4,
+            _ if hdr.name == b".fini" => -3,
+            _ if hdr.name == b".text.startup" => -2,
+            _ if hdr.name == b".text.exit" => -1,
             ChunkId::Got => 2,
             _ if hdr.name == b".toc" => 3,
             ChunkId::RelroPadding => i64::MAX,
@@ -3633,8 +3876,8 @@ fn set_virtual_addresses_by_order<E: Target>(ctx: &mut Context<E>) {
 // Returns the smallest integer N that satisfies N >= val and
 // N % align == skew % align.
 //
-// A section's file offset must be congruent to its virtual address modulo
-// the page size. We use this function to satisfy that requirement.
+// For an allocated section, the file offset and virtual address must be
+// congruent modulo both the page size and the section alignment.
 fn align_with_skew(val: u64, align: u64, skew: u64) -> u64 {
     val + (skew.wrapping_sub(val) & (align - 1))
 }
@@ -3642,79 +3885,24 @@ fn align_with_skew(val: u64, align: u64, skew: u64) -> u64 {
 // Assign file offsets to output sections.
 fn set_file_offsets<E: Target>(ctx: &mut Context<E>) -> u64 {
     let page_size = ctx.args.page_size;
-    let mut fileoff = 0u64;
-    let mut i = 0;
-
-    while i < ctx.chunks.len() {
-        let first = ctx.chunk_header(ctx.chunks[i]).shdr;
-        if first.sh_flags.get() & SHF_ALLOC as u64 == 0 {
-            fileoff = align_to(fileoff, first.sh_addralign.get());
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(fileoff);
-            fileoff += first.sh_size.get();
-            i += 1;
-            continue;
-        }
-        if first.sh_type.get() == SHT_NOBITS {
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(fileoff);
-            i += 1;
+    let mut offset = 0;
+    for i in 0..ctx.chunks.len() {
+        let shdr = &mut ctx.chunk_header_mut(ctx.chunks[i]).shdr;
+        if shdr.sh_type.get() == SHT_NOBITS {
+            shdr.sh_offset.set(offset);
             continue;
         }
 
-        if first.sh_addralign.get() > page_size {
-            fileoff = align_to(fileoff, first.sh_addralign.get());
+        let align = shdr.sh_addralign.get();
+        offset = if shdr.sh_flags.get() & SHF_ALLOC as u64 != 0 {
+            align_with_skew(offset, page_size.max(align), shdr.sh_addr.get())
         } else {
-            fileoff = align_with_skew(fileoff, page_size, first.sh_addr.get());
-        }
-
-        // Assign ALLOC sections contiguous file offsets as long as they
-        // are contiguous in memory.
-        loop {
-            let shdr = ctx.chunk_header(ctx.chunks[i]).shdr;
-            let offset = fileoff + shdr.sh_addr.get() - first.sh_addr.get();
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(offset);
-            i += 1;
-            if i >= ctx.chunks.len() {
-                break;
-            }
-            let next = ctx.chunk_header(ctx.chunks[i]).shdr;
-            if next.sh_flags.get() & SHF_ALLOC as u64 == 0 || next.sh_type.get() == SHT_NOBITS {
-                break;
-            }
-            // If --section-start is given, addresses may not increase
-            // monotonically.
-            if next.sh_addr.get() < first.sh_addr.get() {
-                break;
-            }
-            let prev = ctx.chunk_header(ctx.chunks[i - 1]).shdr;
-            // This section requires larger alignment, so we need to adjust
-            // the offset to ensure offset % align == vaddr % align.
-            if next.sh_addralign.get() > page_size
-                && next.sh_addralign.get() > prev.sh_addralign.get()
-            {
-                break;
-            }
-            // If --section-start is given, there may be a large gap between
-            // sections. We don't want to allocate disk space for a gap if
-            // one exists.
-            let gap = next.sh_addr.get() - prev.sh_addr.get() - prev.sh_size.get();
-            if gap >= page_size {
-                break;
-            }
-        }
-
-        let last = ctx.chunk_header(ctx.chunks[i - 1]).shdr;
-        fileoff = last.sh_offset.get() + last.sh_size.get();
-
-        while i < ctx.chunks.len() {
-            let shdr = ctx.chunk_header(ctx.chunks[i]).shdr;
-            if shdr.sh_flags.get() & SHF_ALLOC as u64 == 0 || shdr.sh_type.get() != SHT_NOBITS {
-                break;
-            }
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(fileoff);
-            i += 1;
-        }
+            align_to(offset, align)
+        };
+        shdr.sh_offset.set(offset);
+        offset += shdr.sh_size.get();
     }
-    fileoff
+    offset
 }
 
 // Remove debug sections from ctx.chunks and save them to ctx.debug_chunks.
@@ -3779,11 +3967,6 @@ pub fn compute_section_headers<E: Target>(ctx: &mut Context<E>) {
     for i in 0..ctx.chunks.len() {
         let id = ctx.chunks[i];
         chunks::update_shdr(ctx, id);
-    }
-
-    if let Some(symtab_shndx) = &mut ctx.symtab_shndx {
-        let n = ctx.symtab.shdr.sh_size.get() / size_of::<ElfSym<E>>() as u64;
-        symtab_shndx.shdr.sh_size.set(n * 4);
     }
 }
 
@@ -3907,8 +4090,7 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     // __rel_iplt_start and __rel_iplt_end. These symbols need to be
     // defined in a statically-linked non-relocatable executable because
-    // such an executable lacks the .dynamic section and thus there's no way
-    // to find ifunc relocations other than these symbols.
+    // libc's startup code finds ifunc relocations by these symbols.
     if ctx.chunks.contains(&ChunkId::RelDyn) && ctx.args.is_static && !ctx.args.pie {
         let n = num_irelative_relocs(ctx) as i64 * size_of::<ElfRel<E>>() as i64;
         stop(ctx, ctx.syms.rel_iplt_start, Some(ChunkId::RelDyn), -n);
@@ -3968,7 +4150,13 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     start(ctx, ctx.syms.global_offset_table, Some(got), 0);
 
     // _PROCEDURE_LINKAGE_TABLE_. We need this on SPARC.
-    start(ctx, ctx.syms.procedure_linkage_table, Some(ChunkId::Plt), 0);
+    if ctx.plt.hdr.shndx != 0 {
+        start(ctx, ctx.syms.procedure_linkage_table, Some(ChunkId::Plt), 0);
+    } else if let Some(sym) = ctx.syms.procedure_linkage_table {
+        // An empty .plt has section index 0 (SHN_UNDEF). Make the
+        // symbol absolute so it doesn't appear to be undefined.
+        ctx.symbols[sym].clear_origin();
+    }
 
     // _TLS_MODULE_BASE_. This symbol is used to obtain the address of
     // the TLS block in the TLSDESC model. I believe GCC and Clang don't
@@ -4041,7 +4229,23 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    // --defsym=sym=value symbols
+    // Re-evaluate now that addresses are known and empty sections are gone.
+    evaluate_provides(ctx);
+    evaluate_defsyms(ctx);
+
+    // --section-order symbols
+    for i in 0..ctx.args.section_order.len() {
+        let ord = &ctx.args.section_order[i];
+        if let SectionOrder::Symbol(name) = ord {
+            let sym = ctx.symbols.get_or_intern(name);
+            if let Some(first) = first {
+                let _ = ctx.set_symbol_output_chunk(sym, first);
+            }
+        }
+    }
+}
+
+pub fn evaluate_defsyms<E: Target>(ctx: &mut Context<E>) {
     for (name, value) in &ctx.args.defsyms {
         let sym = ctx.symbols.get_or_intern(name);
         match value {
@@ -4060,17 +4264,6 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
                 s.value = value;
                 s.set_origin_state(origin);
                 s.set_visibility(vis);
-            }
-        }
-    }
-
-    // --section-order symbols
-    for i in 0..ctx.args.section_order.len() {
-        let ord = &ctx.args.section_order[i];
-        if let SectionOrder::Symbol(name) = ord {
-            let sym = ctx.symbols.get_or_intern(name);
-            if let Some(first) = first {
-                let _ = ctx.set_symbol_output_chunk(sym, first);
             }
         }
     }
@@ -4105,9 +4298,12 @@ pub fn compress_debug_sections<E: Target>(ctx: &mut Context<E>) {
 
 // BLAKE3 is a cryptographic hash function just like SHA256.
 // We use it instead of SHA256 because it's faster.
-pub fn write_build_id<E: Target>(ctx: &mut Context<E>, buf: &mut [u8], is_mmapped: bool) {
-    let _t = ctx.timer("write_build_id");
-    let contents: Vec<u8> = match &ctx.args.build_id {
+pub fn write_build_id<E: Target>(ctx: &mut Context<E>, output: &mut OutputFile) {
+    let Some(sec) = &mut ctx.buildid else { return };
+    let _t = ctx.timers.start("write_build_id");
+    let is_mmapped = output.is_mmapped();
+    let buf = output.buf();
+    sec.contents = match &ctx.args.build_id {
         BuildId::Hex(value) => value.clone(),
         BuildId::Hash(size) => {
             const SHARD: usize = 4 * 1024 * 1024; // 4 MiB
@@ -4141,8 +4337,7 @@ pub fn write_build_id<E: Target>(ctx: &mut Context<E>, buf: &mut [u8], is_mmappe
         BuildId::Uuid => uuid::Uuid::new_v4().into_bytes().to_vec(),
         BuildId::None => unreachable!(),
     };
-    ctx.buildid.as_mut().unwrap().contents = contents;
-    let hdr = ctx.buildid.as_ref().unwrap().hdr.shdr;
+    let hdr = sec.hdr.shdr;
     let start = hdr.sh_offset.get() as usize;
     let end = (hdr.sh_offset.get() + hdr.sh_size.get()) as usize;
     build_id::copy_buf(ctx, &mut buf[start..end]);
@@ -4222,7 +4417,9 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("write_separate_debug_file");
 
     // Open an output file early
-    let mut output = OutputFile::open_locked(&ctx.args.separate_debug_file, 0o666);
+    let path =
+        mold_common::mapped_file::apply_chroot(&ctx.args.chroot, &ctx.args.separate_debug_file);
+    let mut output = OutputFile::open_locked(&path, 0o666);
 
     // We want to write to the debug info file in the background so that the
     // user doesn't have to wait for it to complete.
@@ -4284,6 +4481,14 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     }
     sort_debug_info_sections(ctx);
 
+    // Symbol addresses are final and the debug sections are back in
+    // ctx.chunks, so we can relocate and compact them before compression.
+    let compacted = if ctx.args.compact_debug {
+        crate::compact::prepare(ctx).and_then(|mut s| crate::compact::run(ctx, &mut s))
+    } else {
+        None
+    };
+
     // Handle --compress-debug-sections
     if ctx.args.compress_debug_sections != DebugCompression::None {
         compress_debug_sections(ctx);
@@ -4292,24 +4497,7 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     // Recompute section header contents since we have added debug sections
     compute_section_headers(ctx);
 
-    // Assign file offsets to sections
-    let page_size = ctx.args.page_size;
-    let mut fileoff = 0;
-    for i in 0..ctx.chunks.len() {
-        let id = ctx.chunks[i];
-        let shdr = &mut ctx.chunk_header_mut(id).shdr;
-        if shdr.sh_type.get() == SHT_NOBITS {
-            shdr.sh_offset.set(fileoff);
-        } else if shdr.sh_flags.get() & SHF_ALLOC as u64 != 0 {
-            fileoff = align_with_skew(fileoff, page_size, shdr.sh_addr.get());
-            shdr.sh_offset.set(fileoff);
-            fileoff += shdr.sh_size.get();
-        } else {
-            fileoff = align_to(fileoff, shdr.sh_addralign.get());
-            shdr.sh_offset.set(fileoff);
-            fileoff += shdr.sh_size.get();
-        }
-    }
+    let fileoff = set_file_offsets(ctx);
 
     // The program header keeps its size, since the placeholders' addresses
     // were laid out around it.
@@ -4327,7 +4515,7 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
 
     if ctx.gdb_index.is_some() {
         crate::gdb_index::build_tables_now(ctx);
-        crate::gdb_index::write(ctx, &mut output);
+        crate::gdb_index::write(ctx, &mut output, compacted.as_deref());
     }
 
     // Reverse-compute a CRC32 value so that the CRC32 checksum embedded in

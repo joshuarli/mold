@@ -48,6 +48,24 @@ jobs:
           path: dist/mold-*-linux-musl.tar.xz
           if-no-files-found: error
 
+  build-macos:
+    name: Build (arm64-macos)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # build-macos.sh writes dist/mold-<version>-arm64-macos.tar.xz and links
+      # and runs a program with the mold in it.
+      - name: Build
+        run: ./.github/workflows/build-macos.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mold-arm64-macos
+          path: dist/mold-*-arm64-macos.tar.xz
+          if-no-files-found: error
+
   release:
     name: Create pre-release
     needs: build
@@ -77,3 +95,33 @@ jobs:
             --title "$tag" \
             --prerelease \
             --notes ""
+
+  # The macOS archive joins the published release, so a macOS runner that is
+  # late or missing does not hold back Linux.
+  release-macos:
+    name: Add the macOS archive
+    needs: [release, build-macos]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: mold-arm64-macos
+          path: macos
+      - name: Upload the archive and the refreshed checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          tag="mold-musl-${version}-${GITHUB_SHA::7}"
+          mkdir dist
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir dist
+          (cd dist && sha256sum -c checksums)
+          mv macos/*.tar.xz dist/
+          (cd dist && sha256sum -- *.tar.xz > checksums)
+          gh release upload "$tag" dist/*-arm64-macos.tar.xz --repo "$GITHUB_REPOSITORY"
+          gh release upload "$tag" dist/checksums --clobber --repo "$GITHUB_REPOSITORY"
