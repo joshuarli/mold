@@ -11,13 +11,11 @@ Next: 3
 - **Effort:** M
 - **Design:** docs/rfc/MOLD-1-objc-class-stubs.md
 
-### MOLD-2 · P2 · The Linux releases need the host's musl loader
+### MOLD-2 · P4 · The Linux releases need the host's musl loader
 
 - **Area:** Release
-- **Where:** the `mold-musl` release workflow and its musl build settings
-- **Problem:** `bin/mold` in `mold-musl-3.1.0-5464524` is a dynamic PIE: it names `/lib/ld-musl-x86_64.so.1` as its interpreter and needs `libc.musl-x86_64.so.1` (read with `readelf -d`, 2026-12-25). It can't run on a glibc host, and the fleet requires owned Linux tools to be static musl programs with no interpreter.
-- **Recommendation:** Link the release as a static PIE and make the release job fail when the program has an interpreter or a `NEEDED` entry. Rust's musl target links static by default, so look first for the setting that turns it off. Compare link time with the current release, because a static program also changes the allocator's libc.
-- **Acceptance:** Both Linux archives hold a static PIE, the same check runs in the release job, and linking `xsht` takes no longer than with 3.1.0.
-- **Fix with:** root-cause
+- **Where:** `.cargo/config.toml` (`-crt-static` for musl); `dist.sh --verify-musl`
+- **Problem:** `bin/mold` in the `mold-musl` releases names `/lib/ld-musl-x86_64.so.1` as its interpreter, so it runs only where musl is installed. The fleet requires owned Linux tools to be static programs. This is on purpose: a static program can't `dlopen()` the GCC and LLVM link-time optimization plugins.
+- **Recommendation:** Find out whether any fleet build gives mold an LTO plugin. If none does, publish static programs and drop the plugin. If one does, record mold as an exception in stuff's static musl policy. Hosts and images that use mold today all have musl, so nothing is broken meanwhile.
+- **Fix with:** none
 - **Effort:** S
-
