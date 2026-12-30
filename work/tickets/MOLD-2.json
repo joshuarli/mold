@@ -1,0 +1,17 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "joshuarli/mold",
+    "id": "MOLD-2"
+  },
+  "title": "The Linux releases need the host's musl loader",
+  "priority": "P4",
+  "state": "open",
+  "problem": "`bin/mold` in the `mold-musl` releases names `/lib/ld-musl-x86_64.so.1` as its interpreter, so it runs only where musl is installed. The fleet requires owned Linux tools to be static programs. This is on purpose: a static program can't `dlopen()` the GCC and LLVM link-time optimization plugins. Where: `.cargo/config.toml` (`-crt-static` for musl); `dist.sh --verify-musl`.",
+  "recommendation": "Find out whether any fleet build gives mold an LTO plugin. If none does, publish static programs and drop the plugin. If one does, record mold as an exception in stuff's static musl policy. Hosts and images that use mold today all have musl, so nothing is broken meanwhile.",
+  "scope": [
+    ".cargo/config.toml",
+    "dist.sh"
+  ]
+}
